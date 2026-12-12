@@ -12,6 +12,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createGateway } from "@ai-sdk/gateway";
 import { createVertex } from "@ai-sdk/google-vertex";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { createCerebras } from "@ai-sdk/cerebras";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { createOllama } from "ollama-ai-provider-v2";
 
@@ -36,7 +37,7 @@ vi.mock("@ai-sdk/amazon-bedrock", () => ({
 }));
 
 vi.mock("@ai-sdk/google", () => ({
-  createGoogleGenerativeAI: vi.fn(() => (model: string) => ({ model })),
+  createGoogle: vi.fn(() => (model: string) => ({ model })),
 }));
 
 vi.mock("@ai-sdk/google-vertex", () => ({
@@ -65,6 +66,10 @@ vi.mock("@ai-sdk/openai-compatible", () => ({
   createOpenAICompatible: vi.fn(() => (model: string) => ({ model })),
 }));
 
+vi.mock("@ai-sdk/cerebras", () => ({
+  createCerebras: vi.fn(() => (model: string) => ({ model })),
+}));
+
 vi.mock("@/env", () => ({
   env: {
     DEFAULT_LLMS: "openrouter:openai/gpt-5.4-mini",
@@ -91,10 +96,12 @@ vi.mock("@/env", () => ({
     GOOGLE_APPLICATION_CREDENTIALS: undefined,
     ANTHROPIC_API_KEY: "test-anthropic-key",
     GROQ_API_KEY: "test-groq-key",
+    CEREBRAS_API_KEY: "test-cerebras-key",
     OPENROUTER_API_KEY: "test-openrouter-key",
     AI_GATEWAY_API_KEY: "test-ai-gateway-key",
     OLLAMA_BASE_URL: "http://localhost:11434/api",
     OLLAMA_MODEL: "llama3",
+    LOCAL_LLM_THINKING: "auto",
     OPENAI_COMPATIBLE_BASE_URL: "http://localhost:1234/v1",
     OPENAI_COMPATIBLE_MODEL: "llama-3.2-3b-instruct",
     OPENAI_COMPATIBLE_AUTH_HEADER: undefined,
@@ -142,10 +149,12 @@ describe("Models", () => {
     vi.mocked(env).GOOGLE_THINKING_BUDGET = undefined;
     vi.mocked(env).ANTHROPIC_API_KEY = "test-anthropic-key";
     vi.mocked(env).GROQ_API_KEY = "test-groq-key";
+    vi.mocked(env).CEREBRAS_API_KEY = "test-cerebras-key";
     vi.mocked(env).OPENROUTER_API_KEY = "test-openrouter-key";
     vi.mocked(env).AI_GATEWAY_API_KEY = "test-ai-gateway-key";
     vi.mocked(env).OLLAMA_BASE_URL = "http://localhost:11434/api";
     vi.mocked(env).OLLAMA_MODEL = "llama3";
+    vi.mocked(env).LOCAL_LLM_THINKING = "auto";
     vi.mocked(env).OPENAI_COMPATIBLE_BASE_URL = "http://localhost:1234/v1";
     vi.mocked(env).OPENAI_COMPATIBLE_MODEL = "llama-3.2-3b-instruct";
     vi.mocked(env).OPENAI_COMPATIBLE_AUTH_HEADER = undefined;
@@ -189,16 +198,16 @@ describe("Models", () => {
       expect(result.providerOptions?.openai?.reasoningEffort).toBe("medium");
     });
 
-    it("should use user's provider and model when API key is provided", () => {
+    it("disables OpenAI response storage for user API keys so Zero Data Retention orgs work", () => {
       const userAi = defaultUserAi({
         aiApiKey: "user-api-key",
-        aiProvider: Provider.GOOGLE,
-        aiModel: "gemini-1.5-pro-latest",
+        aiProvider: Provider.OPEN_AI,
+        aiModel: "gpt-5.6-luna",
       });
 
       const result = getModel(userAi);
-      expect(result.provider).toBe(Provider.GOOGLE);
-      expect(result.modelName).toBe("gemini-1.5-pro-latest");
+
+      expect(result.providerOptions?.openai?.store).toBe(false);
     });
 
     it("should use user's API key with default provider when only API key is provided", () => {
@@ -386,17 +395,69 @@ describe("Models", () => {
       });
     });
 
-    it("should configure Groq model correctly", () => {
+    it.each([
+      "default",
+      "chat",
+    ] as const)("configures the Groq default for %s", (role) => {
       const userAi = defaultUserAi({
         aiApiKey: "user-api-key",
         aiProvider: Provider.GROQ,
-        aiModel: "llama-3.3-70b-versatile",
+        aiModel: null,
       });
 
-      const result = getModel(userAi);
+      const result = getModel(userAi, role);
       expect(result.provider).toBe(Provider.GROQ);
-      expect(result.modelName).toBe("llama-3.3-70b-versatile");
+      expect(result.modelName).toBe("openai/gpt-oss-120b");
       expect(result.model).toBeDefined();
+      expect(result.providerOptions).toEqual({
+        groq: { reasoningEffort: role === "chat" ? "medium" : "low" },
+      });
+    });
+
+    it("sends no reasoning effort for a Groq model that doesn't reason", () => {
+      const result = getModel(
+        defaultUserAi({
+          aiApiKey: "user-api-key",
+          aiProvider: Provider.GROQ,
+          aiModel: "llama-3.1-8b-instant",
+        }),
+      );
+
+      expect(result.modelName).toBe("llama-3.1-8b-instant");
+      expect(result.providerOptions).toBeUndefined();
+    });
+
+    it("should configure Cerebras chat with medium reasoning effort", () => {
+      const userAi = defaultUserAi({
+        aiApiKey: "user-api-key",
+        aiProvider: Provider.CEREBRAS,
+        aiModel: "qwen-3.8-27b",
+      });
+
+      const result = getModel(userAi, "chat");
+
+      expect(result.provider).toBe(Provider.CEREBRAS);
+      expect(result.modelName).toBe("qwen-3.8-27b");
+      expect(result.providerOptions).toEqual({
+        cerebras: { reasoningEffort: "medium" },
+      });
+      expect(createCerebras).toHaveBeenCalledWith({
+        apiKey: "user-api-key",
+      });
+    });
+
+    it("should configure Cerebras via CHAT_LLMS", () => {
+      const userAi = defaultUserAi();
+
+      setChatLlms(Provider.CEREBRAS, "qwen-3.8-27b");
+
+      const result = getModel(userAi, "chat");
+
+      expect(result.provider).toBe(Provider.CEREBRAS);
+      expect(result.modelName).toBe("qwen-3.8-27b");
+      expect(result.providerOptions).toEqual({
+        cerebras: { reasoningEffort: "medium" },
+      });
     });
 
     it("should configure OpenRouter model correctly", () => {
@@ -493,7 +554,7 @@ describe("Models", () => {
     it("should configure AI Gateway draft models with medium reasoning effort", () => {
       const userAi = defaultUserAi();
 
-      setDraftLlms(Provider.AI_GATEWAY, "openai/gpt-5.6-luna");
+      setDraftLlms(Provider.AI_GATEWAY, "openai/gpt-6-luna");
 
       const result = getModel(userAi, "draft");
 
@@ -524,6 +585,68 @@ describe("Models", () => {
       expect(result.provider).toBe(Provider.OLLAMA);
       expect(result.modelName).toBe("llama3");
       expect(result.model).toBeDefined();
+    });
+
+    it.each([
+      ["off", false],
+      ["on", true],
+    ] as const)("should send think=%s to Ollama as %s", (setting, think) => {
+      setDefaultLlms(Provider.OLLAMA, "llama3.2");
+      vi.mocked(env).LOCAL_LLM_THINKING = setting;
+
+      const result = getModel(defaultUserAi());
+
+      expect(result.providerOptions).toEqual({ ollama: { think } });
+    });
+
+    it.each([
+      "auto",
+      undefined,
+    ] as const)("should send nothing for Ollama when LOCAL_LLM_THINKING is %s", (setting) => {
+      setDefaultLlms(Provider.OLLAMA, "llama3.2");
+      vi.mocked(env).LOCAL_LLM_THINKING = setting!;
+
+      const result = getModel(defaultUserAi());
+
+      expect(result.providerOptions).toBeUndefined();
+    });
+
+    it("should send only enable_thinking=false for OpenAI-compatible when LOCAL_LLM_THINKING is off", () => {
+      setDefaultLlms(Provider.OPENAI_COMPATIBLE, "llama-3.2-3b-instruct");
+      vi.mocked(env).LOCAL_LLM_THINKING = "off";
+
+      const result = getModel(defaultUserAi());
+
+      expect(result.providerOptions).toEqual({
+        "openai-compatible": {
+          chat_template_kwargs: { enable_thinking: false },
+        },
+      });
+    });
+
+    it("should send only enable_thinking=true for OpenAI-compatible when LOCAL_LLM_THINKING is on", () => {
+      setDefaultLlms(Provider.OPENAI_COMPATIBLE, "llama-3.2-3b-instruct");
+      vi.mocked(env).LOCAL_LLM_THINKING = "on";
+
+      const result = getModel(defaultUserAi());
+
+      expect(result.providerOptions).toEqual({
+        "openai-compatible": {
+          chat_template_kwargs: { enable_thinking: true },
+        },
+      });
+    });
+
+    it.each([
+      "auto",
+      undefined,
+    ] as const)("should send nothing for OpenAI-compatible when LOCAL_LLM_THINKING is %s", (setting) => {
+      setDefaultLlms(Provider.OPENAI_COMPATIBLE, "llama-3.2-3b-instruct");
+      vi.mocked(env).LOCAL_LLM_THINKING = setting!;
+
+      const result = getModel(defaultUserAi());
+
+      expect(result.providerOptions).toBeUndefined();
     });
 
     it("should accept an Ollama server origin without /api", () => {
@@ -637,12 +760,24 @@ describe("Models", () => {
 
       expect(result.provider).toBe(Provider.AZURE_FOUNDRY);
       expect(result.modelName).toBe("deployment-name");
-      expect(createOpenAICompatible).toHaveBeenCalledWith({
-        name: "azure-foundry",
+      // Chat Completions rejects function tools on reasoning models, so
+      // Foundry must go through the Azure provider's Responses API.
+      expect(createAzure).toHaveBeenCalledWith({
+        apiKey: TEST_AZURE_FOUNDRY_API_KEY,
         baseURL: TEST_AZURE_FOUNDRY_BASE_URL,
-        supportsStructuredOutputs: true,
-        headers: { "api-key": TEST_AZURE_FOUNDRY_API_KEY },
       });
+      expect(createOpenAICompatible).not.toHaveBeenCalled();
+      expect(result.providerOptions?.openai?.reasoningEffort).toBe("low");
+    });
+
+    it("should configure Azure Foundry draft models with medium reasoning effort", () => {
+      const userAi = defaultUserAi();
+
+      setDraftLlms(Provider.AZURE_FOUNDRY, "deployment-name");
+
+      const result = getModel(userAi, "draft");
+
+      expect(result.providerOptions?.openai?.reasoningEffort).toBe("medium");
     });
 
     it("should skip Azure Foundry list entries without an API key", () => {

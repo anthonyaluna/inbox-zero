@@ -1,20 +1,25 @@
-import { z } from "zod";
 import type { gmail_v1 } from "@googleapis/gmail";
 import MailComposer from "nodemailer/lib/mail-composer";
 import type Mail from "nodemailer/lib/mailer";
 import type { Attachment } from "nodemailer/lib/mailer";
-import { type WithMailerAttachments, zodAttachment } from "@/utils/types/mail";
-import { convertEmailHtmlToText } from "@/utils/mail";
+import type { SendEmailBody, WithMailerAttachments } from "@/utils/types/mail";
+import { convertOutgoingEmailHtmlToText } from "@/utils/mail";
 import {
   forwardEmailHtml,
   forwardEmailSubject,
   forwardEmailText,
 } from "@/utils/gmail/forward";
 import type { ParsedMessage } from "@/utils/types";
-import { createReplyContent, formatEmailDate } from "@/utils/gmail/reply";
+import { createReplyContent } from "@/utils/gmail/reply";
+import { renderReplyBodyHtml } from "@/utils/email/reply-body-html";
+import { formatReplyQuotedHeader } from "@/utils/email/reply-quote";
 import type { EmailForAction } from "@/utils/ai/types";
-import { createScopedLogger } from "@/utils/logger";
-import { withGmailRetry } from "@/utils/gmail/retry";
+import { createScopedLogger, type Logger } from "@/utils/logger";
+import {
+  extractErrorInfo,
+  withGmailNonIdempotentWriteRetry,
+  withGmailRetry,
+} from "@/utils/gmail/retry";
 import {
   buildReplyAllRecipients,
   formatCcList,
@@ -23,7 +28,15 @@ import {
 import { formatReplySubject } from "@/utils/email/subject";
 import { buildThreadingHeaders } from "@/utils/email/threading";
 import { ensureEmailSendingEnabled } from "@/utils/mail";
-import { convertNewlinesToBr, textToHtmlParagraphs } from "@/utils/string";
+import { getMessage } from "@/utils/gmail/message";
+import {
+  getGmailAttachment,
+  getGmailMessageAttachments,
+} from "@/utils/gmail/attachment";
+import { getDraftIdForMessage } from "@/utils/gmail/draft";
+import { SafeError } from "@/utils/error";
+import { GmailLabel } from "@/utils/gmail/label";
+import { textToHtmlParagraphs } from "@/utils/string";
 import {
   buildQuotedPlainText,
   quotePlainTextContent,
@@ -31,25 +44,6 @@ import {
 
 const logger = createScopedLogger("gmail/mail");
 
-export const sendEmailBody = z.object({
-  replyToEmail: z
-    .object({
-      threadId: z.string(),
-      headerMessageId: z.string(), // this is different to the gmail message id and looks something like <123...abc@mail.example.com>
-      references: z.string().optional(), // for threading
-      messageId: z.string().optional(), // platform-specific message ID (Graph ID for Outlook)
-    })
-    .optional(),
-  to: z.string(),
-  from: z.string().optional(),
-  cc: z.string().optional(),
-  bcc: z.string().optional(),
-  replyTo: z.string().optional(),
-  subject: z.string(),
-  messageHtml: z.string(),
-  attachments: z.array(zodAttachment).optional(),
-});
-export type SendEmailBody = z.infer<typeof sendEmailBody>;
 type MailSendEmailBody = WithMailerAttachments<SendEmailBody>;
 
 const encodeMessage = (message: Buffer) =>
@@ -59,11 +53,15 @@ const encodeMessage = (message: Buffer) =>
     .replace(/\//g, "_")
     .replace(/=+$/, "");
 
-export const createMail = async (options: Mail.Options) => {
+export async function buildMailMessage(options: Mail.Options) {
   const mailComposer = new MailComposer(options);
-  const message = await mailComposer.compile().build();
-  return encodeMessage(message);
-};
+  const compiledMessage = mailComposer.compile();
+  compiledMessage.keepBcc = true;
+  return compiledMessage.build();
+}
+
+export const createMail = async (options: Mail.Options) =>
+  encodeMessage(await buildMailMessage(options));
 
 const createRawMailMessage = async ({
   to,
@@ -103,9 +101,7 @@ const createRawMailMessage = async ({
       headerMessageId: replyToEmail?.headerMessageId || "",
       references: replyToEmail?.references,
     }),
-    headers: {
-      "X-Mailer": "Inbox Zero Web",
-    },
+    headers: { "X-Mailer": "Inbox Zero Web" },
   });
 };
 
@@ -114,20 +110,75 @@ const createRawMailMessage = async ({
 export async function sendEmailWithHtml(
   gmail: gmail_v1.Gmail,
   body: MailSendEmailBody,
+  sendLogger: Logger = logger,
 ) {
   ensureEmailSendingEnabled();
 
   let messageText: string;
 
   try {
-    messageText = convertEmailHtmlToText({ htmlText: body.messageHtml });
+    messageText = convertOutgoingEmailHtmlToText(body.messageHtml);
   } catch (error) {
-    logger.error("Error converting email html to text", { error });
+    sendLogger.error("Error converting email html to text", { error });
     messageText = stripHtmlTagsForPlainText(body.messageHtml).trim();
   }
 
-  const raw = await createRawMailMessage({ ...body, messageText });
-  const result = await withGmailRetry(() =>
+  const forwardedAttachments = body.replyToEmail?.forwardedMessageId
+    ? (await getForwardedMessage(gmail, body.replyToEmail.forwardedMessageId))
+        .attachments
+    : [];
+
+  const raw = await createRawMailMessage({
+    ...body,
+    attachments: forwardedAttachments.length
+      ? [...(body.attachments ?? []), ...forwardedAttachments]
+      : body.attachments,
+    messageText,
+  });
+  sendLogger.info("Prepared Gmail send", getGmailSendMetadata(raw, body));
+  const { replyToEmail } = body;
+  if (replyToEmail?.messageId) {
+    const message = await getMessage(
+      replyToEmail.messageId,
+      gmail,
+      "metadata",
+    ).catch((error: unknown) => {
+      if (extractErrorInfo(error).status === 404) {
+        sendLogger.warn("Reply source disappeared before sending", {
+          messageId: replyToEmail.messageId,
+        });
+        throw new SafeError(
+          "The email or draft you were replying to is no longer available in Gmail. Check Sent before trying again.",
+        );
+      }
+      throw error;
+    });
+    if (message.labelIds?.includes(GmailLabel.DRAFT)) {
+      if (message.labelIds.includes(GmailLabel.SENT)) {
+        throw new SafeError(
+          "This draft is already marked as sent in Gmail. Check Sent before sending another copy.",
+        );
+      }
+      const draftId = await getDraftIdForMessage(gmail, replyToEmail.messageId);
+      if (!draftId) {
+        throw new SafeError(
+          "This draft is no longer available in Gmail. Check Sent before trying again.",
+        );
+      }
+
+      // Sending the existing draft consumes it and applies edits in one request.
+      return trackGmailSend("drafts.send", sendLogger, () =>
+        gmail.users.drafts.send({
+          userId: "me",
+          requestBody: {
+            id: draftId,
+            message: { threadId: replyToEmail.threadId, raw },
+          },
+        }),
+      );
+    }
+  }
+  const result = await trackGmailSend("messages.send", sendLogger, () =>
     gmail.users.messages.send({
       userId: "me",
       requestBody: {
@@ -155,12 +206,18 @@ export async function replyToEmail(
   >,
   reply: string,
   from?: string,
-  options?: { replyTo?: string; attachments?: Attachment[] },
+  options?: {
+    replyTo?: string;
+    cc?: string;
+    bcc?: string;
+    attachments?: Attachment[];
+  },
 ) {
   ensureEmailSendingEnabled();
 
   const { html } = createReplyContent({
     textContent: reply,
+    htmlContent: renderReplyBodyHtml(reply),
     message,
   });
   const messageText = buildReplyMessageText({
@@ -172,6 +229,8 @@ export async function replyToEmail(
   const raw = await createRawMailMessage({
     to: message.headers["reply-to"] || message.headers.from,
     from,
+    cc: options?.cc,
+    bcc: options?.bcc,
     replyTo: options?.replyTo,
     subject: formatReplySubject(message.headers.subject),
     messageText,
@@ -184,7 +243,7 @@ export async function replyToEmail(
     },
   });
 
-  const result = await withGmailRetry(() =>
+  const result = await withGmailNonIdempotentWriteRetry(() =>
     gmail.users.messages.send({
       userId: "me",
       requestBody: {
@@ -217,20 +276,32 @@ export async function forwardEmail(
   }
 
   const attachments = await Promise.all(
-    message.attachments?.map(async (attachment) => {
-      const attachmentData = await withGmailRetry(() =>
-        gmail.users.messages.attachments.get({
-          userId: "me",
-          messageId: message.id,
-          id: attachment.attachmentId,
-        }),
-      );
-      return {
-        content: Buffer.from(attachmentData.data.data || "", "base64"),
-        contentType: attachment.mimeType,
-        filename: attachment.filename,
-      };
-    }) || [],
+    [...(message.attachments ?? []), ...(message.inline ?? [])].map(
+      async (attachment): Promise<Attachment> => {
+        const attachmentData = await getGmailAttachment(
+          gmail,
+          message.id,
+          attachment.attachmentId,
+        );
+        const contentId = attachment.headers["content-id"]
+          ?.trim()
+          .replace(/^<|>$/g, "");
+        const disposition = attachment.headers["content-disposition"]
+          ?.split(";")[0]
+          .trim()
+          .toLowerCase();
+        return {
+          cid: contentId || undefined,
+          contentDisposition:
+            disposition === "inline" || (!disposition && contentId)
+              ? "inline"
+              : "attachment",
+          content: Buffer.from(attachmentData.data || "", "base64url"),
+          contentType: attachment.mimeType,
+          filename: attachment.filename,
+        };
+      },
+    ),
   );
 
   const raw = await createRawMailMessage({
@@ -249,7 +320,7 @@ export async function forwardEmail(
     attachments,
   });
 
-  const result = await withGmailRetry(() =>
+  const result = await withGmailNonIdempotentWriteRetry(() =>
     gmail.users.messages.send({
       userId: "me",
       requestBody: {
@@ -268,6 +339,7 @@ export async function draftEmail(
   originalEmail: EmailForAction,
   args: {
     to?: string;
+    from?: string;
     subject?: string;
     content: string;
     cc?: string;
@@ -278,6 +350,7 @@ export async function draftEmail(
 ) {
   const { html } = createReplyContent({
     textContent: args.content,
+    htmlContent: renderReplyBodyHtml(args.content),
     message: originalEmail,
   });
   const messageText = buildReplyMessageText({
@@ -299,6 +372,7 @@ export async function draftEmail(
 
   const raw = await createRawMailMessage({
     to: recipients.to,
+    from: args.from,
     cc: formatCcList(ccList),
     bcc: formatCcList(bccList),
     subject: args.subject || originalEmail.headers.subject,
@@ -357,26 +431,17 @@ export function buildReplyMessageText({
   textContent?: string;
   message: Pick<ParsedMessage, "headers" | "textPlain">;
 }) {
-  const quotedDate = formatEmailDate(new Date(message.headers.date));
-  const quotedHeader = `On ${quotedDate}, ${message.headers.from} wrote:`;
-  const quotedContent = quotePlainTextContent(message.textPlain);
-
   return buildQuotedPlainText({
     textContent: renderReplyBodyAsPlainText(textContent),
-    quotedHeader,
-    quotedContent,
+    quotedHeader: formatReplyQuotedHeader(message.headers),
+    quotedContent: quotePlainTextContent(message.textPlain),
   });
 }
 
 function renderReplyBodyAsPlainText(textContent?: string) {
   if (!textContent) return "";
 
-  return convertEmailHtmlToText({
-    htmlText: convertNewlinesToBr(textContent),
-  })
-    .replace(/\r\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return convertOutgoingEmailHtmlToText(renderReplyBodyHtml(textContent));
 }
 
 export function stripHtmlTagsForPlainText(html: string) {
@@ -436,4 +501,77 @@ function readHtmlTagName(value: string, start: number) {
   }
 
   return tagName;
+}
+
+async function trackGmailSend<T>(
+  gmailOperation: "messages.send" | "drafts.send",
+  logger: Logger,
+  send: () => Promise<T>,
+): Promise<T> {
+  const startedAt = Date.now();
+  logger.info("Gmail send request started", { gmailOperation });
+  try {
+    const result = await withGmailNonIdempotentWriteRetry(send, 5, { logger });
+    logger.info("Gmail send request accepted", {
+      gmailOperation,
+      durationMs: Date.now() - startedAt,
+    });
+    return result;
+  } catch (error) {
+    const { status, googleErrorStatus } = extractErrorInfo(error);
+    logger.warn("Gmail send request failed", {
+      gmailOperation,
+      durationMs: Date.now() - startedAt,
+      status,
+      googleErrorStatus,
+    });
+    throw error;
+  }
+}
+
+/**
+ * Graph carries a forward's files across on its own, but a Gmail send or
+ * draft composes its own MIME, so the parts of the message being forwarded
+ * have to be fetched and re-attached.
+ */
+export async function getForwardedMessage(
+  gmail: gmail_v1.Gmail,
+  forwardedMessageId: string,
+): Promise<{ threadId?: string; attachments: Attachment[] }> {
+  const message = await getMessage(forwardedMessageId, gmail).catch(
+    (error: unknown) => {
+      if (extractErrorInfo(error).status !== 404) throw error;
+      throw new SafeError(
+        "Reload the original message before forwarding. Its attachments could not be verified.",
+      );
+    },
+  );
+
+  // A part that fails to download fails the send: silently dropping one file
+  // from a forward is worse than asking the user to try again.
+  return {
+    threadId: message.threadId ?? undefined,
+    attachments: await getGmailMessageAttachments(
+      gmail,
+      forwardedMessageId,
+      message.payload,
+    ),
+  };
+}
+
+function getGmailSendMetadata(raw: string, body: MailSendEmailBody) {
+  const mime = Buffer.from(raw, "base64url");
+  const headerEnd = mime.indexOf("\r\n\r\n");
+  const mimeHeaders = mime
+    .subarray(0, headerEnd < 0 ? mime.length : headerEnd)
+    .toString("utf8");
+  return {
+    hasExplicitFrom: Boolean(body.from?.trim()),
+    hasMimeFrom: /^from:/im.test(mimeHeaders),
+    hasReplyMessageId: Boolean(body.replyToEmail?.messageId),
+    hasThreadId: Boolean(body.replyToEmail?.threadId),
+    hasInReplyTo: /^in-reply-to:/im.test(mimeHeaders),
+    mimeBytes: mime.length,
+    attachmentCount: body.attachments?.length ?? 0,
+  };
 }

@@ -1,8 +1,11 @@
-import pRetry, { AbortError } from "p-retry";
 import { createScopedLogger, type Logger } from "@/utils/logger";
-import { sleep } from "@/utils/sleep";
 import { isFetchError } from "@/utils/retry/is-fetch-error";
 import { getRetryAfterHeaderFromError } from "@/utils/retry/get-retry-after-header";
+import {
+  getRetryAfterDelayMs,
+  type ProviderRetryPolicy,
+  withProviderRetry,
+} from "@/utils/retry/provider-retry";
 
 const logger = createScopedLogger("gmail-retry");
 export const MAX_GMAIL_BLOCKING_RETRY_DELAY_MS = 10_000;
@@ -14,6 +17,7 @@ interface RetryLogContext {
 interface ErrorInfo {
   code?: string;
   errorMessage: string;
+  googleErrorMessage?: string;
   googleErrorStatus?: string;
   reason?: string;
   status?: number;
@@ -29,80 +33,65 @@ export async function withGmailRetry<T>(
   maxRetries = 5,
   context?: RetryLogContext,
 ): Promise<T> {
-  const retryLogger = context?.logger || logger;
+  return withGmailRetryPolicy(operation, maxRetries, context, "all");
+}
 
-  try {
-    return await pRetry(operation, {
-      retries: maxRetries,
-      onFailedAttempt: async (attempt) => {
-        const originalError = getRetryAttemptError(attempt);
-        const attemptNumber = getRetryAttemptNumber(attempt);
-        const errorInfo = extractErrorInfo(originalError);
-        const { retryable, isRateLimit, isServerError, isFailedPrecondition } =
-          isRetryableError(errorInfo);
-        const retryLogFields = buildRetryLogFields(errorInfo);
+/** Retries ambiguous sends only when Gmail explicitly rejected them for throttling. */
+export async function withGmailNonIdempotentWriteRetry<T>(
+  operation: () => Promise<T>,
+  maxRetries = 5,
+  context?: RetryLogContext,
+): Promise<T> {
+  return withGmailRetryPolicy(
+    operation,
+    maxRetries,
+    context,
+    "rate-limit-only",
+  );
+}
 
-        if (!retryable) {
-          retryLogger.warn("Non-retryable error encountered", retryLogFields);
-          throw originalError;
-        }
+async function withGmailRetryPolicy<T>(
+  operation: () => Promise<T>,
+  maxRetries: number,
+  context: RetryLogContext | undefined,
+  retryPolicy: ProviderRetryPolicy,
+): Promise<T> {
+  return withProviderRetry(operation, {
+    providerName: "Gmail",
+    logger: context?.logger || logger,
+    maxRetries,
+    maxBlockingDelayMs: MAX_GMAIL_BLOCKING_RETRY_DELAY_MS,
+    retryPolicy,
+    classify: (attempt) => {
+      const errorInfo = extractErrorInfo(attempt.error);
+      const { retryable, isRateLimit, isServerError, isFailedPrecondition } =
+        isRetryableError(errorInfo);
+      const retryAfterHeader = getRetryAfterHeaderFromError(attempt.error);
 
-        const retryAfterHeader = getRetryAfterHeader(originalError);
-        const retryAfterFromMessage = parseRetryTime(
-          errorInfo.errorMessage,
-        )?.toISOString();
-
-        const delayMs = calculateRetryDelay(
+      return {
+        retryable,
+        isRateLimit,
+        delayMs: calculateRetryDelay(
           isRateLimit,
           isServerError,
           isFailedPrecondition,
-          attemptNumber,
+          attempt.attemptNumber,
           retryAfterHeader,
           errorInfo.errorMessage,
-        );
-
-        retryLogger.warn("Gmail error. Will retry", {
-          delaySeconds: Math.ceil(delayMs / 1000),
-          attemptNumber,
-          maxRetries,
-          ...retryLogFields,
+        ),
+        logFields: {
+          ...buildRetryLogFields(errorInfo),
           retryAfterHeader,
-          retryAfterFromMessage,
+          retryAfterFromMessage: parseRetryTime(
+            errorInfo.errorMessage,
+          )?.toISOString(),
           isRateLimit,
           isServerError,
           isFailedPrecondition,
-        });
-
-        if (delayMs > MAX_GMAIL_BLOCKING_RETRY_DELAY_MS) {
-          retryLogger.warn("Aborting retry due to long backoff in serverless", {
-            delaySeconds: Math.ceil(delayMs / 1000),
-            maxBlockingDelaySeconds: Math.ceil(
-              MAX_GMAIL_BLOCKING_RETRY_DELAY_MS / 1000,
-            ),
-            attemptNumber,
-            maxRetries,
-            ...retryLogFields,
-          });
-          throw new AbortError(
-            toErrorInstance(
-              originalError,
-              errorInfo.errorMessage ||
-                "Aborted retry due to long backoff in serverless",
-            ),
-          );
-        }
-
-        // Apply the custom delay
-        if (delayMs > 0) {
-          await sleep(delayMs);
-        }
-      },
-    });
-  } catch (error) {
-    const originalError = getAbortOriginalError(error);
-    if (originalError !== undefined) throw originalError;
-    throw error;
-  }
+        },
+      };
+    },
+  });
 }
 
 /**
@@ -126,7 +115,13 @@ export function extractErrorInfo(error: unknown): ErrorInfo {
     getFirstErrorValue(cause.errors, "reason") ??
     getFirstErrorValue(responseError.errors, "reason") ??
     undefined;
-  const googleErrorStatus = (responseError.status as string) ?? undefined;
+  const googleErrorStatus = [responseError.status, cause.status].find(
+    (value): value is string => typeof value === "string",
+  );
+  const googleErrorMessage =
+    typeof responseError.message === "string"
+      ? responseError.message
+      : undefined;
   const primaryMessage =
     (cause?.message as string) ??
     (err?.message as string) ??
@@ -139,7 +134,14 @@ export function extractErrorInfo(error: unknown): ErrorInfo {
 
   const errorMessage = String(primaryMessage);
 
-  return { status, code, reason, googleErrorStatus, errorMessage };
+  return {
+    status,
+    code,
+    reason,
+    googleErrorStatus,
+    googleErrorMessage,
+    errorMessage,
+  };
 }
 
 /**
@@ -178,8 +180,12 @@ export function isRetryableError(errorInfo: ErrorInfo): {
       errorMessage,
     );
 
+  // Gmail is disabled for the account, so retrying only delays the failure.
+  const isMailServiceDisabled = /mail service not enabled/i.test(errorMessage);
+
   const isFailedPrecondition =
     !hasExistingPushClient &&
+    !isMailServiceDisabled &&
     status === 400 &&
     (String(reason).toLowerCase() === "failedprecondition" ||
       /precondition check failed/i.test(errorMessage));
@@ -219,33 +225,11 @@ export function calculateRetryDelay(
   retryAfterHeader?: string,
   errorMessage?: string,
 ): number {
-  // Try to parse retry time from error message
-  const retryTime = parseRetryTime(errorMessage || "");
-  if (retryTime) {
-    const delayMs = Math.max(0, retryTime.getTime() - Date.now());
-    if (delayMs > 0) {
-      return delayMs;
-    }
-    // If stale, fall through to fallback logic
-  }
-
-  // Handle Retry-After header
-  if (retryAfterHeader) {
-    const retryAfterSeconds = Number.parseInt(retryAfterHeader, 10);
-    if (!Number.isNaN(retryAfterSeconds)) {
-      return retryAfterSeconds * 1000;
-    }
-
-    // Try parsing as HTTP-date
-    const retryDate = new Date(retryAfterHeader);
-    if (!Number.isNaN(retryDate.getTime())) {
-      const delayMs = Math.max(0, retryDate.getTime() - Date.now());
-      if (delayMs > 0) {
-        return delayMs;
-      }
-      // If stale, fall through to fallback logic
-    }
-  }
+  const explicitDelayMs = getExplicitRetryDelayMs(
+    retryAfterHeader,
+    errorMessage,
+  );
+  if (explicitDelayMs !== undefined) return explicitDelayMs;
 
   // Use different fallback delays based on error type
   if (isServerError) {
@@ -265,6 +249,21 @@ export function calculateRetryDelay(
 
   // Default exponential backoff for other retryable errors: 1s, 2s, 4s, 8s, 16s
   return Math.min(1000 * 2 ** (attemptNumber - 1), 16_000);
+}
+
+/** The retry delay Gmail stated, in its error message or a Retry-After header. */
+export function getExplicitRetryDelayMs(
+  retryAfterHeader?: string,
+  errorMessage?: string,
+): number | undefined {
+  const retryTime = parseRetryTime(errorMessage || "");
+  if (retryTime) {
+    const delayMs = retryTime.getTime() - Date.now();
+    // A stale retry time falls through to the header.
+    if (delayMs > 0) return delayMs;
+  }
+
+  return getRetryAfterDelayMs(retryAfterHeader);
 }
 
 /**
@@ -303,10 +302,6 @@ function buildRetryLogFields(errorInfo: ErrorInfo) {
     errorMessage: trimErrorMessage(errorInfo.errorMessage),
     isFetchError: isFetchError(errorInfo),
   };
-}
-
-export function getRetryAfterHeader(error: unknown): string | undefined {
-  return getRetryAfterHeaderFromError(error);
 }
 
 function getFirstErrorValue(
@@ -357,38 +352,6 @@ function getRetryAttemptError(attempt: unknown): unknown {
     return attemptRecord.error;
   }
   return attempt;
-}
-
-function getRetryAttemptNumber(attempt: unknown): number {
-  const attemptRecord = toRecord(attempt);
-  const attemptNumber = attemptRecord.attemptNumber;
-  if (typeof attemptNumber !== "number" || Number.isNaN(attemptNumber)) {
-    return 1;
-  }
-  return attemptNumber;
-}
-
-function toErrorInstance(error: unknown, fallbackMessage: string): Error {
-  if (error instanceof Error) return error;
-
-  const message =
-    typeof error === "string" && error.trim()
-      ? error
-      : fallbackMessage || "Retry aborted";
-  const normalizedError = new Error(message);
-
-  if (error && typeof error === "object") {
-    Object.assign(normalizedError, error);
-  }
-
-  return normalizedError;
-}
-
-function getAbortOriginalError(error: unknown): unknown | undefined {
-  const errorRecord = toRecord(error);
-  if (errorRecord.name !== "AbortError") return;
-  if (!("originalError" in errorRecord)) return;
-  return errorRecord.originalError;
 }
 
 function toRecord(value: unknown): Record<string, unknown> {

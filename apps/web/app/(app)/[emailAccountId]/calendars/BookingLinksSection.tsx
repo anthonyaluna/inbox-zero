@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { Copy, ExternalLink, Link2, Settings2, Zap } from "lucide-react";
 import { useAction } from "next-safe-action/hooks";
 import { useForm, type SubmitHandler } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { z } from "zod";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CardBasic } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
@@ -63,6 +65,7 @@ function BookingLinksWithInboxZeroLink() {
 }
 
 function InboxZeroBookingLinkPanel() {
+  const { t } = useLingui();
   const { emailAccountId, emailAccount } = useAccount();
   const { data, isLoading, error, mutate } = useBookingLinks();
   const [configureLinkId, setConfigureLinkId] = useState<string | null>(null);
@@ -73,8 +76,6 @@ function InboxZeroBookingLinkPanel() {
     data?.bookingLinks.find(
       (bookingLink) => bookingLink.id === configureLinkId,
     ) ?? null;
-  const timezone =
-    data?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const defaultName = emailAccount?.name?.trim() || null;
   const defaultTitle = "Booking link";
   const defaultSlug = getBookingLinkSlugSuggestion(defaultName);
@@ -83,13 +84,14 @@ function InboxZeroBookingLinkPanel() {
     createBookingLinkAction.bind(null, emailAccountId),
     {
       onSuccess: () => {
-        toastSuccess({ description: "Booking link created" });
+        toastSuccess({ description: t`Booking link created` });
       },
       onError: (actionError) => {
         toastError({
-          description:
-            getActionErrorMessage(actionError.error) ??
-            "Failed to create booking link",
+          description: getActionErrorMessage(
+            actionError.error,
+            t`Failed to create booking link`,
+          ),
         });
       },
     },
@@ -101,9 +103,10 @@ function InboxZeroBookingLinkPanel() {
       onSuccess: () => mutate(),
       onError: (actionError) => {
         toastError({
-          description:
-            getActionErrorMessage(actionError.error) ??
-            "Failed to update booking link",
+          description: getActionErrorMessage(
+            actionError.error,
+            t`Failed to update booking link`,
+          ),
         });
       },
     },
@@ -143,10 +146,7 @@ function InboxZeroBookingLinkPanel() {
           defaultSlug={defaultSlug}
           onClose={() => setCreateOpen(false)}
           onCreate={async (input) => {
-            const result = await createLink({
-              ...input,
-              timezone,
-            });
+            const result = await createLink(input);
             const newLinkId = result?.data?.id;
             if (!newLinkId) return;
 
@@ -179,6 +179,7 @@ function CalendarBookingLinkCard({
 }: {
   disabledByInboxZeroLink?: boolean;
 }) {
+  const { t } = useLingui();
   const { emailAccountId } = useAccount();
   const analytics = useProductAnalytics("calendars");
   const { data, isLoading, error, mutate } = useCalendars();
@@ -191,27 +192,11 @@ function CalendarBookingLinkCard({
         analytics.captureAction("calendar_booking_link_saved", {
           had_existing_booking_link: Boolean(calendarBookingLink),
         });
-        toastSuccess({ description: "Booking link updated!" });
+        toastSuccess({ description: t`Booking link updated!` });
         mutate();
       },
     },
   );
-
-  const {
-    register,
-    handleSubmit,
-    reset,
-    formState: { errors },
-  } = useForm<z.infer<typeof updateBookingLinkBody>>({
-    resolver: zodResolver(updateBookingLinkBody),
-    defaultValues: { bookingLink: calendarBookingLink || "" },
-  });
-
-  useEffect(() => {
-    if (calendarBookingLink !== null || data) {
-      reset({ bookingLink: calendarBookingLink || "" });
-    }
-  }, [calendarBookingLink, reset, data]);
 
   const onSubmit: SubmitHandler<z.infer<typeof updateBookingLinkBody>> = (
     formData,
@@ -226,8 +211,8 @@ function CalendarBookingLinkCard({
 
   return (
     <SettingCard
-      title="Calendar Booking Link"
-      description="Your booking link for the AI to share when scheduling meetings"
+      title={t`Calendar Booking Link`}
+      description={t`Your booking link for the AI to share when scheduling meetings`}
       collapseOnMobile
       right={
         <LoadingContent
@@ -237,35 +222,63 @@ function CalendarBookingLinkCard({
         >
           {disabledByInboxZeroLink ? (
             <span className="text-sm text-muted-foreground">
-              Using Inbox Zero booking link
+              <Trans>Using Inbox Zero booking link</Trans>
             </span>
-          ) : (
-            <form
-              onSubmit={handleSubmit(onSubmit)}
-              className="flex flex-col gap-2 sm:flex-row sm:items-center w-full md:w-auto"
-            >
-              <div className="w-full sm:w-80">
-                <Input
-                  type="url"
-                  name="bookingLink"
-                  placeholder="https://cal.com/your-link"
-                  registerProps={register("bookingLink")}
-                  error={errors.bookingLink}
-                />
-              </div>
-              <Button
-                type="submit"
-                loading={isExecuting}
-                size="sm"
-                className="w-full sm:w-auto"
-              >
-                Save
-              </Button>
-            </form>
-          )}
+          ) : data ? (
+            <CalendarBookingLinkForm
+              key={calendarBookingLink || "empty"}
+              bookingLink={calendarBookingLink}
+              isExecuting={isExecuting}
+              onSubmit={onSubmit}
+            />
+          ) : null}
         </LoadingContent>
       }
     />
+  );
+}
+
+function CalendarBookingLinkForm({
+  bookingLink,
+  isExecuting,
+  onSubmit,
+}: {
+  bookingLink: string | null;
+  isExecuting: boolean;
+  onSubmit: SubmitHandler<z.infer<typeof updateBookingLinkBody>>;
+}) {
+  const {
+    register,
+    handleSubmit,
+    formState: { errors },
+  } = useForm<z.infer<typeof updateBookingLinkBody>>({
+    resolver: zodResolver(updateBookingLinkBody),
+    defaultValues: { bookingLink: bookingLink || "" },
+  });
+
+  return (
+    <form
+      onSubmit={handleSubmit(onSubmit)}
+      className="flex flex-col gap-2 sm:flex-row sm:items-center w-full md:w-auto"
+    >
+      <div className="w-full sm:w-80">
+        <Input
+          type="url"
+          name="bookingLink"
+          placeholder="https://cal.com/your-link"
+          registerProps={register("bookingLink")}
+          error={errors.bookingLink}
+        />
+      </div>
+      <Button
+        type="submit"
+        loading={isExecuting}
+        size="sm"
+        className="w-full sm:w-auto"
+      >
+        <Trans>Save</Trans>
+      </Button>
+    </form>
   );
 }
 
@@ -273,16 +286,20 @@ function EmptyLinkCard({ onCreate }: { onCreate: () => void }) {
   return (
     <CardBasic className="px-4 py-4">
       <div className="mb-1 flex items-center gap-2">
-        <h3 className="font-medium">Booking link</h3>
-        <span className="rounded-md border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-blue-600 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-400">
-          New
-        </span>
+        <h3 className="font-medium">
+          <Trans>Booking link</Trans>
+        </h3>
+        <Badge variant="info" size="xs">
+          <Trans>New</Trans>
+        </Badge>
       </div>
       <p className="mb-4 text-sm text-muted-foreground">
-        Create a link people can use to book time on your calendar.
+        <Trans>
+          Create a link people can use to book time on your calendar.
+        </Trans>
       </p>
       <Button onClick={onCreate} Icon={Zap}>
-        Create booking link
+        <Trans>Create booking link</Trans>
       </Button>
     </CardBasic>
   );
@@ -299,6 +316,7 @@ function ActiveLinkCard({
   onToggle: (next: boolean) => void;
   onConfigure: () => void;
 }) {
+  const { t } = useLingui();
   const publicUrl =
     typeof window !== "undefined"
       ? `${window.location.origin}/book/${link.slug}`
@@ -309,9 +327,9 @@ function ActiveLinkCard({
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(publicUrl);
-      toastSuccess({ description: "Booking link copied" });
+      toastSuccess({ description: t`Booking link copied` });
     } catch {
-      toastError({ description: "Failed to copy booking link" });
+      toastError({ description: t`Failed to copy booking link` });
     }
   };
 
@@ -320,16 +338,18 @@ function ActiveLinkCard({
       <div className="mb-3 flex items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <h3 className="font-medium">Booking link</h3>
+            <h3 className="font-medium">
+              <Trans>Booking link</Trans>
+            </h3>
             {!isActive ? (
-              <span className="inline-flex items-center gap-1 rounded-md border bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              <Badge variant="muted" size="sm">
                 <span className="size-1.5 rounded-full bg-muted-foreground/60" />
-                Inactive
-              </span>
+                <Trans>Inactive</Trans>
+              </Badge>
             ) : null}
           </div>
           <p className="text-sm text-muted-foreground">
-            Used by our AI to schedule appointments over email.
+            <Trans>Used by our AI to schedule appointments over email.</Trans>
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -337,7 +357,7 @@ function ActiveLinkCard({
             checked={isActive}
             disabled={isToggling}
             onCheckedChange={onToggle}
-            aria-label="Toggle booking link"
+            aria-label={t`Toggle booking link`}
           />
           <Button
             variant="outline"
@@ -345,7 +365,7 @@ function ActiveLinkCard({
             Icon={Settings2}
             onClick={onConfigure}
           >
-            Configure
+            <Trans>Configure</Trans>
           </Button>
         </div>
       </div>
@@ -371,8 +391,8 @@ function ActiveLinkCard({
               type="button"
               onClick={handleCopy}
               className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
-              aria-label="Copy booking link"
-              title="Copy booking link"
+              aria-label={t`Copy booking link`}
+              title={t`Copy booking link`}
             >
               <Copy className="size-4" />
             </button>
@@ -381,14 +401,16 @@ function ActiveLinkCard({
               target="_blank"
               rel="noreferrer"
               className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
-              aria-label="Open booking link"
-              title="Open booking link"
+              aria-label={t`Open booking link`}
+              title={t`Open booking link`}
             >
               <ExternalLink className="size-4" />
             </a>
           </>
         ) : (
-          <span className="text-[11px] text-muted-foreground">not live</span>
+          <span className="text-[11px] text-muted-foreground">
+            <Trans>not live</Trans>
+          </span>
         )}
       </div>
     </CardBasic>

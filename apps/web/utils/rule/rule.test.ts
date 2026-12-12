@@ -3,33 +3,50 @@ import prisma from "@/utils/__mocks__/prisma";
 import { ActionType, GroupItemType } from "@/generated/prisma/enums";
 import { createEmailProvider } from "@/utils/email/provider";
 import { DELETE_EMAIL_ACTION_DISABLED_MESSAGE } from "@/utils/delete-email-action";
-import { WEBHOOK_ACTION_DISABLED_MESSAGE } from "@/utils/webhook-action";
+import { WEBHOOK_ACTION_DISABLED_MESSAGE } from "@/utils/outbound-webhook/action";
 import { getActionRiskLevel } from "@/utils/risk";
 
-const { createRuleHistoryMock, mockEnv } = vi.hoisted(() => ({
+const {
+  createRuleHistoryMock,
+  mockEnv,
+  mockIsIntegrationActionEnabledForEmailAccountId,
+  trackRuleEventMock,
+} = vi.hoisted(() => ({
+  trackRuleEventMock: vi.fn(),
   createRuleHistoryMock: vi.fn(),
   mockEnv: {
     webhookActionsEnabled: true,
     deleteEmailActionEnabled: true,
   },
+  mockIsIntegrationActionEnabledForEmailAccountId: vi
+    .fn()
+    .mockResolvedValue(true),
 }));
 
 vi.mock("@/utils/prisma");
 vi.mock("@/utils/risk", () => ({
   getActionRiskLevel: vi.fn(),
 }));
-vi.mock("@/app/(app)/[emailAccountId]/assistant/examples", () => ({
-  hasExampleParams: vi.fn(() => false),
-}));
 vi.mock("@/utils/rule/rule-history", () => ({
   createRuleHistory: createRuleHistoryMock,
   ruleHistoryRuleInclude: { actions: true, group: true },
+}));
+vi.mock("@/utils/analytics/rule-events.server", () => ({
+  RULE_ANALYTICS_EVENTS: {
+    ruleChanged: "Rule changed",
+    ruleDeleted: "Rule deleted",
+  },
+  trackRuleEvent: trackRuleEventMock,
 }));
 vi.mock("@/utils/email/provider-types", () => ({
   isMicrosoftProvider: vi.fn(() => false),
 }));
 vi.mock("@/utils/email/provider", () => ({
   createEmailProvider: vi.fn(),
+}));
+vi.mock("@/utils/integration-action.server", () => ({
+  isIntegrationActionEnabledForEmailAccountId:
+    mockIsIntegrationActionEnabledForEmailAccountId,
 }));
 vi.mock("@/utils/label/resolve-label", () => ({
   resolveLabelNameAndId: vi.fn(),
@@ -60,7 +77,6 @@ import {
   setRuleEnabled,
   setRuleRunOnThreads,
   updateRule,
-  updateRuleInstructions,
   updateRuleActions,
 } from "./rule";
 import { createTestLogger } from "@/__tests__/helpers";
@@ -79,6 +95,48 @@ type ResolvedRuleAction = Parameters<
 
 describe("deleteRule", () => {
   beforeEach(resetRuleMocks);
+
+  it.each([
+    "rule",
+    "group",
+  ])("does not report a failed %s deletion", async (target) => {
+    const error = new Error("Delete failed");
+    if (target === "group") prisma.group.deleteMany.mockRejectedValue(error);
+    else prisma.rule.delete.mockRejectedValue(error);
+
+    await expect(
+      deleteRule({
+        emailAccountId: EMAIL_ACCOUNT_ID,
+        ruleId: RULE_ID,
+        groupId: target === "group" ? GROUP_ID : undefined,
+      }),
+    ).rejects.toThrow("Delete failed");
+
+    expect(trackRuleEventMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "rule",
+    "group",
+    "missing group",
+  ])("reports one successful %s deletion", async (target) => {
+    prisma.group.deleteMany.mockResolvedValue({
+      count: target === "group" ? 1 : 0,
+    });
+    prisma.rule.delete.mockResolvedValue({ id: RULE_ID } as never);
+
+    await deleteRule({
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      ruleId: RULE_ID,
+      groupId: target === "rule" ? undefined : GROUP_ID,
+    });
+
+    expect(trackRuleEventMock).toHaveBeenCalledExactlyOnceWith({
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      event: "Rule deleted",
+      properties: { ruleId: RULE_ID },
+    });
+  });
 
   it("deletes the group first and relies on cascade delete for grouped rules", async () => {
     prisma.group.deleteMany.mockResolvedValue({ count: 1 });
@@ -647,17 +705,6 @@ describe("rule history snapshots", () => {
 
   it.each([
     {
-      name: "updating instructions",
-      data: { instructions: "updated instructions" },
-      triggerType: "instructions_updated",
-      run: () =>
-        updateRuleInstructions({
-          ruleId: RULE_ID,
-          emailAccountId: EMAIL_ACCOUNT_ID,
-          instructions: "updated instructions",
-        }),
-    },
-    {
       name: "toggling rule enablement",
       data: { enabled: false },
       triggerType: "enabled_updated",
@@ -697,6 +744,40 @@ describe("rule history snapshots", () => {
       rule: expect.objectContaining({ id: RULE_ID }),
       triggerType,
     });
+  });
+});
+
+describe("rule analytics", () => {
+  beforeEach(resetRuleMocks);
+
+  it("reports rule changes with their trigger", async () => {
+    prisma.rule.update.mockResolvedValue({
+      id: RULE_ID,
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      enabled: false,
+      systemType: null,
+      actions: [],
+      group: null,
+    } as any);
+
+    await setRuleEnabled({
+      ruleId: RULE_ID,
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      enabled: false,
+    });
+
+    await vi.waitFor(() =>
+      expect(trackRuleEventMock).toHaveBeenCalledWith({
+        emailAccountId: EMAIL_ACCOUNT_ID,
+        event: "Rule changed",
+        properties: {
+          ruleId: RULE_ID,
+          triggerType: "enabled_updated",
+          systemType: null,
+          enabled: false,
+        },
+      }),
+    );
   });
 });
 
@@ -788,6 +869,98 @@ describe("webhook URL validation at save time", () => {
     });
 
     expect(prisma.rule.create).toHaveBeenCalled();
+  });
+});
+
+describe("integration action access", () => {
+  beforeEach(() => {
+    resetRuleMocks();
+    mockIsIntegrationActionEnabledForEmailAccountId.mockResolvedValue(true);
+    prisma.rule.findFirst.mockResolvedValue({
+      from: null,
+      actions: [],
+    } as never);
+    prisma.mcpConnection.findMany.mockResolvedValue([
+      { integration: { name: "todoist" } },
+    ] as never);
+    prisma.rule.update.mockResolvedValue({
+      id: RULE_ID,
+      actions: [],
+      group: null,
+    } as never);
+  });
+
+  it("checks access once when updating integration actions", async () => {
+    await updateRuleActions({
+      ruleId: RULE_ID,
+      actions: [integrationAction()],
+      provider: "gmail",
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      logger,
+    });
+
+    expect(
+      mockIsIntegrationActionEnabledForEmailAccountId,
+    ).toHaveBeenCalledOnce();
+    expect(prisma.rule.update).toHaveBeenCalled();
+  });
+
+  it("rejects integration action updates when access is disabled", async () => {
+    mockIsIntegrationActionEnabledForEmailAccountId.mockResolvedValue(false);
+
+    await expect(
+      updateRuleActions({
+        ruleId: RULE_ID,
+        actions: [integrationAction()],
+        provider: "gmail",
+        emailAccountId: EMAIL_ACCOUNT_ID,
+        logger,
+      }),
+    ).rejects.toThrow("Integration actions are not enabled for this user.");
+
+    expect(prisma.mcpConnection.findMany).not.toHaveBeenCalled();
+    expect(prisma.rule.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("unsupported action delays", () => {
+  beforeEach(resetRuleMocks);
+
+  it("saves a delay on an action that can't be delayed as no delay", async () => {
+    prisma.rule.findFirst.mockResolvedValue({
+      from: null,
+      actions: [],
+    } as never);
+    prisma.rule.update.mockResolvedValue({
+      id: RULE_ID,
+      actions: [],
+      group: null,
+    } as never);
+
+    await updateRuleActions({
+      ruleId: RULE_ID,
+      actions: [
+        {
+          ...webhookRuleAction("https://example.com/hook"),
+          delayInMinutes: 30,
+        },
+        { ...archiveAction(), delayInMinutes: 30 },
+      ],
+      provider: "gmail",
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      logger,
+    });
+
+    const savedActions = (
+      prisma.rule.update.mock.calls[0][0].data.actions as any
+    ).createMany.data;
+    expect(savedActions).toEqual([
+      expect.objectContaining({
+        type: ActionType.CALL_WEBHOOK,
+        delayInMinutes: null,
+      }),
+      expect.objectContaining({ type: ActionType.ARCHIVE, delayInMinutes: 30 }),
+    ]);
   });
 });
 
@@ -888,6 +1061,67 @@ describe("draft messaging actions", () => {
   });
 });
 
+describe("explicit rule creation", () => {
+  beforeEach(resetRuleMocks);
+
+  it.each([
+    ActionType.FORWARD,
+    ActionType.REPLY,
+    ActionType.SEND_EMAIL,
+  ])("creates an enabled %s rule without a second enable step", async (type) => {
+    prisma.rule.create.mockImplementation(
+      async ({ data }) =>
+        ({
+          ...data,
+          id: RULE_ID,
+          actions: [],
+          group: null,
+        }) as any,
+    );
+    vi.mocked(getActionRiskLevel).mockReturnValue({
+      level: "high",
+      message: "Dynamic content",
+    });
+    const rule = await createRule({
+      result: createRuleResult({ actions: [{ ...forwardAction(), type }] }),
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      provider: "gmail",
+      runOnThreads: true,
+      logger,
+    });
+    expect(rule.enabled).toBe(true);
+  });
+
+  it("does not silently disable a submitted rule based on example text", async () => {
+    prisma.rule.create.mockImplementation(
+      async ({ data }) =>
+        ({
+          ...data,
+          id: RULE_ID,
+          actions: [],
+          group: null,
+        }) as any,
+    );
+    const rule = await createRule({
+      result: createRuleResult({
+        from: "sender@example.com",
+        actions: [
+          {
+            type: ActionType.REPLY,
+            fields: { content: "Book at https://cal.com/example" },
+            delayInMinutes: null,
+          } as RuleAction,
+        ],
+      }),
+      emailAccountId: EMAIL_ACCOUNT_ID,
+      provider: "gmail",
+      runOnThreads: true,
+      logger,
+    });
+    expect(rule.enabled).toBe(true);
+  });
+});
+
 function resetRuleMocks() {
   vi.clearAllMocks();
   mockEnv.webhookActionsEnabled = true;
@@ -966,6 +1200,14 @@ function deleteAction(): RuleAction {
   return {
     type: ActionType.DELETE,
     fields: null,
+    delayInMinutes: null,
+  } as RuleAction;
+}
+
+function integrationAction(): RuleAction {
+  return {
+    type: ActionType.INTEGRATION,
+    fields: { content: "Create a task" } as any,
     delayInMinutes: null,
   } as RuleAction;
 }

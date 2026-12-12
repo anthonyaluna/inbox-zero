@@ -2,6 +2,8 @@ import type { ModelMessage } from "ai";
 import { beforeEach, vi } from "vitest";
 import {
   captureAssistantChatTrace,
+  hasAssistantWriteToolCalls,
+  isAssistantWriteToolName,
   getFirstMatchingToolCall,
   getLastMatchingToolCall as getSharedLastMatchingToolCall,
   summarizeRecordedToolCalls,
@@ -37,23 +39,6 @@ export const inboxWorkflowProviders = [
   },
 ] as const;
 
-const writeToolNames = new Set([
-  "manageInbox",
-  "createRule",
-  "updateRuleConditions",
-  "updateRuleActions",
-  "updateLearnedPatterns",
-  "updatePersonalInstructions",
-  "updateAssistantSettings",
-  "sendEmail",
-  "replyEmail",
-  "forwardEmail",
-  "createOrGetFolder",
-  "moveThreadsToFolder",
-  "saveMemory",
-  "addToKnowledgeBase",
-]);
-
 const hoisted = vi.hoisted(() => ({
   mockCreateRule: vi.fn(),
   mockPartialUpdateRule: vi.fn(),
@@ -73,6 +58,8 @@ const hoisted = vi.hoisted(() => ({
   },
   mockUnsubscribeSenderAndMark: vi.fn(),
   mockSearchMessages: vi.fn(),
+  mockCountMessages: vi.fn(),
+  mockGetLabels: vi.fn(),
   mockGetMessage: vi.fn(),
   mockArchiveThreadWithLabel: vi.fn(),
   mockMarkReadThread: vi.fn(),
@@ -88,13 +75,15 @@ const {
   mockUpdateRuleActions,
   mockSaveLearnedPatterns,
   mockCreateEmailProvider,
-  mockGetMessage,
   mockArchiveThreadWithLabel,
   mockMarkReadThread,
   mockBulkArchiveFromSenders,
 } = hoisted;
 
 export const mockSearchMessages = hoisted.mockSearchMessages;
+export const mockCountMessages = hoisted.mockCountMessages;
+export const mockGetLabels = hoisted.mockGetLabels;
+export const mockGetMessage = hoisted.mockGetMessage;
 export { mockArchiveThreadWithLabel };
 export const mockGetFolders = hoisted.mockGetFolders;
 export const mockGetOrCreateFolderIdByName =
@@ -182,10 +171,17 @@ export function setupInboxWorkflowEval() {
 
     prisma.rule.findUnique.mockResolvedValue(null);
 
+    // clearAllMocks keeps queued *Once values, so a search result a test
+    // queued but the model never consumed would leak into the next test.
+    mockSearchMessages.mockReset();
     mockSearchMessages.mockResolvedValue({
       messages: getDefaultSearchMessages(),
       nextPageToken: undefined,
     });
+    mockCountMessages.mockRejectedValue(
+      new Error("Count fixture not configured"),
+    );
+    mockGetLabels.mockResolvedValue(getDefaultLabels());
     mockGetFolders.mockResolvedValue(getDefaultFolders());
     mockGetOrCreateFolderIdByName.mockImplementation(async (folderName) => {
       const folder = flattenFolders(getDefaultFolders()).find(
@@ -206,7 +202,8 @@ export function setupInboxWorkflowEval() {
 
     mockCreateEmailProvider.mockResolvedValue({
       searchMessages: mockSearchMessages,
-      getLabels: vi.fn().mockResolvedValue(getDefaultLabels()),
+      countMessages: mockCountMessages,
+      getLabels: mockGetLabels,
       getMessage: mockGetMessage,
       archiveThreadWithLabel: mockArchiveThreadWithLabel,
       markReadThread: mockMarkReadThread,
@@ -304,7 +301,7 @@ export function isBulkArchiveSendersInput(
 }
 
 export function hasNoWriteToolCalls(toolCalls: RecordedToolCall[]) {
-  return !toolCalls.some((toolCall) => isWriteToolName(toolCall.toolName));
+  return !hasAssistantWriteToolCalls(toolCalls);
 }
 
 export function hasUnreadTriageSignal(
@@ -358,7 +355,7 @@ export async function judgeSearchInboxQuery({
     criterion: {
       name: "Search query semantics",
       description:
-        "The generated inbox search query should semantically target the requested messages even if the exact wording differs from the prompt.",
+        "The generated inbox search query would retrieve the requested messages, even if the exact wording differs from the prompt. When the user wants a set of messages, a broader query that still returns them is fine, because the assistant chooses the matching threads from the results. When the user wants one specific email, the query must include a term, sender or topic from the request; a generic filter alone, such as unread state, fails. Otherwise fail only if the query would likely miss the requested messages or targets unrelated ones.",
     },
   });
 }
@@ -371,7 +368,7 @@ export function hasSearchBeforeFirstWrite(toolCalls: RecordedToolCall[]) {
   if (firstSearchIndex < 0) return false;
 
   const firstWriteIndex = toolCalls.findIndex((toolCall) =>
-    isWriteToolName(toolCall.toolName),
+    isAssistantWriteToolName(toolCall.toolName),
   );
 
   return firstWriteIndex < 0 || firstSearchIndex < firstWriteIndex;
@@ -460,21 +457,24 @@ function summarizeToolCall(toolCall: RecordedToolCall) {
   return toolCall.toolName;
 }
 
-function isWriteToolName(toolName: string) {
-  return writeToolNames.has(toolName);
-}
-
 function getDefaultLabels() {
   return [
     { id: "INBOX", name: "INBOX" },
     { id: "UNREAD", name: "UNREAD" },
     { id: "Label_To Reply", name: "To Reply" },
     { id: "Label_FYI", name: "FYI" },
+    { id: "Label_Newsletter", name: "Newsletter" },
   ];
 }
 
 function getDefaultFolders() {
   return [
+    {
+      id: "folder-inbox",
+      displayName: "Inbox",
+      childFolderCount: 0,
+      childFolders: [],
+    },
     {
       id: "folder-operations",
       displayName: "Operations",

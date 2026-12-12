@@ -4,6 +4,7 @@ import type { UserAIFields } from "@/utils/llms/types";
 export const LlmUseCase = {
   AssistantChat: "assistant-chat",
   AutomationCheckInMessage: "automation-check-in-message",
+  BulkInboxActionFilter: "bulk-inbox-action-filter",
   CalendarAvailability: "calendar-availability",
   CategorizeSender: "categorize-sender",
   CategorizeSendersBulk: "categorize-senders-bulk",
@@ -26,7 +27,6 @@ export const LlmUseCase = {
   EmailReportResponsePatterns: "email-report-response-patterns",
   EmailReportSummaryGeneration: "email-report-summary-generation",
   EmailReportUserPersona: "email-report-user-persona",
-  FindSnippets: "find-snippets",
   KnowledgeExtraction: "knowledge-extraction",
   LearnedWritingStyleCompaction: "learned-writing-style-compaction",
   McpAgent: "mcp-agent",
@@ -34,16 +34,17 @@ export const LlmUseCase = {
   MeetingFollowUpDraft: "meeting-follow-up-draft",
   MeetingSummary: "meeting-summary",
   MeetingWebSearch: "meeting-web-search",
-  OnboardingChat: "onboarding-chat",
   ParseFilingReply: "parse-filing-reply",
   PersonaAnalysis: "persona-analysis",
   PromptToRules: "prompt-to-rules",
+  PromptToSplit: "prompt-to-split",
   ReplyContextCollector: "reply-context-collector",
   ReplyMemoryExtraction: "reply-memory-extraction",
   ReplyMemorySelection: "reply-memory-selection",
   ReplyNudge: "reply-nudge",
   Summarise: "summarise",
   TranslateEmail: "translate-email",
+  UnsubscribePageState: "unsubscribe-page-state",
   WritingStyleAnalysis: "writing-style-analysis",
 } as const;
 
@@ -52,6 +53,7 @@ export type LlmUseCase = (typeof LlmUseCase)[keyof typeof LlmUseCase];
 export const LLM_USE_CASE_MODEL_TYPES = {
   [LlmUseCase.AssistantChat]: "chat",
   [LlmUseCase.AutomationCheckInMessage]: "economy",
+  [LlmUseCase.BulkInboxActionFilter]: "economy",
   [LlmUseCase.CalendarAvailability]: "default",
   [LlmUseCase.CategorizeSender]: "default",
   [LlmUseCase.CategorizeSendersBulk]: "economy",
@@ -73,7 +75,6 @@ export const LLM_USE_CASE_MODEL_TYPES = {
   [LlmUseCase.EmailReportResponsePatterns]: "default",
   [LlmUseCase.EmailReportSummaryGeneration]: "economy",
   [LlmUseCase.EmailReportUserPersona]: "default",
-  [LlmUseCase.FindSnippets]: "chat",
   [LlmUseCase.KnowledgeExtraction]: "economy",
   [LlmUseCase.LearnedWritingStyleCompaction]: "economy",
   [LlmUseCase.McpAgent]: "economy",
@@ -81,23 +82,23 @@ export const LLM_USE_CASE_MODEL_TYPES = {
   [LlmUseCase.MeetingFollowUpDraft]: "draft",
   [LlmUseCase.MeetingSummary]: "default",
   [LlmUseCase.MeetingWebSearch]: "economy",
-  [LlmUseCase.OnboardingChat]: "chat",
   [LlmUseCase.ParseFilingReply]: "economy",
   [LlmUseCase.PersonaAnalysis]: "economy",
   [LlmUseCase.PromptToRules]: "chat",
+  [LlmUseCase.PromptToSplit]: "economy",
   [LlmUseCase.ReplyContextCollector]: "economy",
   [LlmUseCase.ReplyMemoryExtraction]: "economy",
   [LlmUseCase.ReplyMemorySelection]: "economy",
   [LlmUseCase.ReplyNudge]: "chat",
   [LlmUseCase.Summarise]: "default",
   [LlmUseCase.TranslateEmail]: "economy",
+  [LlmUseCase.UnsubscribePageState]: "economy",
   [LlmUseCase.WritingStyleAnalysis]: "default",
 } as const satisfies Record<LlmUseCase, ModelType>;
 
 export function getModelForUseCase(
   userAi: UserAIFields,
   useCase: LlmUseCase,
-  online = false,
 ): SelectModel {
-  return getModel(userAi, LLM_USE_CASE_MODEL_TYPES[useCase], online);
+  return getModel(userAi, LLM_USE_CASE_MODEL_TYPES[useCase]);
 }

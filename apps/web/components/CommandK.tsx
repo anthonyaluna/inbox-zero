@@ -1,8 +1,23 @@
 "use client";
 
+import type { MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
+import { isThreadStarred } from "@/app/(app)/[emailAccountId]/mail/star-state";
 import * as React from "react";
-import { ArchiveIcon, Loader2Icon } from "lucide-react";
-import { useAtomValue } from "jotai";
+import dynamic from "next/dynamic";
+import {
+  Loader2Icon,
+  MessageSquarePlusIcon,
+  MonitorIcon,
+  MoonIcon,
+  SunIcon,
+  UsersIcon,
+} from "lucide-react";
+import { useTheme } from "next-themes";
+import { useAtom, useAtomValue, useSetAtom } from "jotai";
+import { buildMailCommandPalette } from "@/app/(app)/[emailAccountId]/mail/mail-command-palette";
+import { ShortcutsDialog } from "@/app/(app)/[emailAccountId]/mail/ShortcutsDialog";
 import {
   CommandDialog,
   CommandEmpty,
@@ -14,13 +29,54 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { useComposeModal } from "@/providers/ComposeModalProvider";
-import { refetchEmailListAtom } from "@/store/email";
-import { archiveEmails } from "@/store/archive-queue";
+import { env } from "@/env";
+import {
+  commandPaletteOpenAtom,
+  feedbackDialogOpenAtom,
+  mailCommandContextAtom,
+  senderCommandContextAtom,
+  shortcutsDialogOpenAtom,
+} from "@/store/command-palette";
+import type {
+  MailCommandContext,
+  SenderCommandContext,
+} from "@/store/command-palette";
 import { useDisplayedEmail } from "@/hooks/useDisplayedEmail";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { useCommandPaletteCommands } from "@/hooks/useCommandPaletteCommands";
 import { fuzzySearch } from "@/lib/commands/fuzzy-search";
 import type { Command, CommandSection } from "@/lib/commands/types";
+import { ShortcutsProvider } from "@/lib/shortcuts/ShortcutsProvider";
+import { useShortcuts } from "@/lib/shortcuts/useShortcuts";
+import {
+  buildShortcutPaletteCommands,
+  MAIL_SHORTCUT_SCOPES,
+  type ShortcutHandlers,
+} from "@/lib/shortcuts/registry";
+import { useThread } from "@/hooks/useThread";
+import { useOptionalMailClient } from "@inboxzero/mail-react/MailEngineProvider";
+import { mutationPayloadToChange } from "@/utils/mail-engine/mutation-change";
+import { submitConversationChange } from "@/utils/mail-engine/submit-conversations";
+import { admissionRejectionCopy } from "@/utils/mail-engine/admission-notice";
+import { AccountCommandList } from "@/components/AccountCommandList";
+import { toastError } from "@/components/Toast";
+import { trackMailAction } from "@/utils/analytics/mail-usage";
+
+// Split chrono-node and its 8 locale parsers out of the app-wide CommandK
+// startup bundle; they only load when the user opens the snooze sub-palette.
+const SnoozeCommandList = dynamic(
+  () =>
+    import("@/components/SnoozeCommandList").then(
+      (mod) => mod.SnoozeCommandList,
+    ),
+  {
+    loading: () => (
+      <div className="flex items-center justify-center py-6">
+        <Loader2Icon className="h-5 w-5 animate-spin text-muted-foreground" />
+      </div>
+    ),
+  },
+);
 
 const SECTION_ORDER: CommandSection[] = [
   "actions",
@@ -30,181 +86,360 @@ const SECTION_ORDER: CommandSection[] = [
   "settings",
 ];
 
-const SECTION_LABELS: Record<CommandSection, string> = {
-  actions: "Actions",
-  navigation: "Navigation",
-  rules: "Rules",
-  accounts: "Switch Account",
-  settings: "Settings",
+const SECTION_LABELS: Record<CommandSection, MessageDescriptor> = {
+  actions: msg`Actions`,
+  navigation: msg`Navigation`,
+  rules: msg`Rules`,
+  accounts: msg`Switch Account`,
+  settings: msg`Settings`,
 };
 
-export function CommandK() {
-  const [open, setOpen] = React.useState(false);
+/** Still shown in ⌘K when a conversation is selected and mail actions take over. */
+const ALWAYS_VISIBLE_SHORTCUT_COMMANDS = new Set(["compose", "help"]);
+
+// Mounted app-wide. It enables the mail scope everywhere so the side-panel email
+// viewer keeps its triage keys on any page. That doesn't collide with the mail
+// route's own bindings: these handlers are only defined when the side panel has a
+// thread (`side-panel-thread-id`), which the mail list never sets — and the mail
+// screen in turn stands down while the side panel is open.
+export function CommandK({ feedbackEnabled }: { feedbackEnabled: boolean }) {
+  return (
+    <ShortcutsProvider scopes={MAIL_SHORTCUT_SCOPES}>
+      <CommandPalette feedbackEnabled={feedbackEnabled} />
+      <ShortcutsDialog />
+    </ShortcutsProvider>
+  );
+}
+
+function CommandPalette({ feedbackEnabled }: { feedbackEnabled: boolean }) {
+  const mailCommandContext = useAtomValue(mailCommandContextAtom);
+  const senderCommandContext = useAtomValue(senderCommandContextAtom);
+  const displayedEmail = useDisplayedEmail();
+  const activeMailContext = displayedEmail.threadId ? null : mailCommandContext;
+  const senderContextMatchesTarget = Boolean(
+    activeMailContext?.target &&
+      senderCommandContext &&
+      activeMailContext.target.emailAccountId ===
+        senderCommandContext.emailAccountId &&
+      activeMailContext.target.threadId === senderCommandContext.threadId,
+  );
+
+  return (
+    <CommandPaletteContent
+      feedbackEnabled={feedbackEnabled}
+      displayedEmail={displayedEmail}
+      mailCommandContext={activeMailContext}
+      senderCommandContext={
+        senderContextMatchesTarget ? senderCommandContext : null
+      }
+    />
+  );
+}
+
+function CommandPaletteContent({
+  feedbackEnabled,
+  displayedEmail,
+  mailCommandContext,
+  senderCommandContext,
+}: {
+  feedbackEnabled: boolean;
+  displayedEmail: ReturnType<typeof useDisplayedEmail>;
+  mailCommandContext: MailCommandContext | null;
+  senderCommandContext: SenderCommandContext | null;
+}) {
+  const { i18n, t } = useLingui();
+  const [open, setOpen] = useAtom(commandPaletteOpenAtom);
+  const setShortcutsOpen = useSetAtom(shortcutsDialogOpenAtom);
+  const setFeedbackOpen = useSetAtom(feedbackDialogOpenAtom);
+  const [activePage, setPage] = React.useState<"root" | "snooze" | "accounts">(
+    "root",
+  );
   const [search, setSearch] = React.useState("");
+  const page =
+    activePage === "snooze" && !mailCommandContext?.actions.snooze
+      ? "root"
+      : activePage;
+  const { setTheme } = useTheme();
 
   const { emailAccountId } = useAccount();
-  const { threadId, showEmail } = useDisplayedEmail();
-  const refreshEmailList = useAtomValue(refetchEmailListAtom);
+  const client = useOptionalMailClient();
+  const { threadId, showEmail } = displayedEmail;
+  const { data: displayedThread, isLoading: isDisplayedThreadLoading } =
+    useThread({ id: threadId });
   const { onOpen: onOpenComposeModal } = useComposeModal();
-  const { commands, isLoading } = useCommandPaletteCommands();
+  const { commands, isLoading } = useCommandPaletteCommands({
+    enabled: open && !mailCommandContext,
+  });
 
-  const onArchive = React.useCallback(() => {
-    if (threadId) {
-      const threadIds = [threadId];
-      archiveEmails({
-        threadIds,
-        onSuccess: () =>
-          refreshEmailList?.refetch({ removedThreadIds: threadIds }),
-        emailAccountId,
-      });
-      showEmail(null);
-    }
-  }, [refreshEmailList, threadId, showEmail, emailAccountId]);
+  const shortcutHandlers: ShortcutHandlers = {
+    commandPalette: () => {
+      setPage("root");
+      setSearch("");
+      setOpen((wasOpen) => !wasOpen);
+    },
+    compose: env.NEXT_PUBLIC_MAIL_APP_ENABLED ? onOpenComposeModal : undefined,
+    help: () => setShortcutsOpen(true),
+    archive: threadId
+      ? async () => {
+          if (displayedThread?.thread.id !== threadId) {
+            toastError({
+              description: isDisplayedThreadLoading
+                ? t`Email is still loading`
+                : t`Email is unavailable`,
+            });
+            return;
+          }
+          try {
+            const change = mutationPayloadToChange({ kind: "archive" });
+            if (!client || !change) {
+              throw new Error("Mail engine is unavailable");
+            }
+            const { admission } = await submitConversationChange({
+              accountId: emailAccountId,
+              change,
+              client,
+              conversationId: threadId,
+            });
+            if (admission.status === "rejected") {
+              toastError({
+                description:
+                  admissionRejectionCopy(admission.code) ??
+                  t`Couldn't queue archiving this email`,
+              });
+              return;
+            }
+            showEmail(null);
+          } catch {
+            toastError({
+              description: t`Couldn't queue archiving this email`,
+            });
+          }
+        }
+      : undefined,
+    star: threadId
+      ? async () => {
+          if (displayedThread?.thread.id !== threadId) {
+            toastError({
+              description: isDisplayedThreadLoading
+                ? t`Email is still loading`
+                : t`Email is unavailable`,
+            });
+            return;
+          }
+          try {
+            const change = mutationPayloadToChange({
+              kind: "set_starred_state",
+              starred: !isThreadStarred(displayedThread.thread.messages),
+            });
+            if (!client || !change) {
+              throw new Error("Mail engine is unavailable");
+            }
+            const { admission } = await submitConversationChange({
+              accountId: emailAccountId,
+              change,
+              client,
+              conversationId: threadId,
+            });
+            if (admission.status === "rejected") {
+              toastError({
+                description:
+                  admissionRejectionCopy(admission.code) ??
+                  t`Couldn’t update the star for this email`,
+              });
+            }
+          } catch {
+            toastError({
+              description: t`Couldn’t update the star for this email`,
+            });
+          }
+        }
+      : undefined,
+    forward:
+      threadId && displayedThread?.thread.id === threadId
+        ? () => {
+            const messageId = displayedThread.thread.messages.at(-1)?.id;
+            if (!messageId) return;
+            showEmail({
+              threadId,
+              autoOpenForwardForMessageId: messageId,
+              showReplyButton: true,
+            });
+          }
+        : undefined,
+    snooze: mailCommandContext?.actions.snooze
+      ? () => {
+          setSearch("");
+          setPage("snooze");
+          setOpen(true);
+        }
+      : undefined,
+    // While the palette is open, Escape belongs to the dialog.
+    backToList: open || !threadId ? undefined : () => showEmail(null),
+  };
 
-  // build action commands that include archive and compose
-  const actionCommands = React.useMemo<Command[]>(() => {
-    const actions: Command[] = [];
+  useShortcuts(shortcutHandlers);
 
-    if (threadId) {
-      actions.unshift({
-        id: "archive",
-        label: "Archive",
-        description: "Archive current email",
-        icon: ArchiveIcon,
-        shortcut: "E",
-        section: "actions",
-        priority: 0,
-        keywords: ["archive", "remove", "delete"],
-        action: () => onArchive(),
-      });
-    }
+  const shortcutCommands = buildShortcutPaletteCommands(shortcutHandlers, i18n);
+  const mailCommands = mailCommandContext
+    ? buildMailCommandPalette({
+        actions: {
+          archive: mailCommandContext.actions.archive,
+          moveToInbox: mailCommandContext.actions.moveToInbox,
+          forward: mailCommandContext.actions.forward,
+          label: mailCommandContext.actions.label,
+          addToSplit: mailCommandContext.actions.addToSplit,
+          star: mailCommandContext.actions.star,
+          markRead: mailCommandContext.actions.markRead,
+          markSpam: mailCommandContext.actions.markSpam,
+          markUnread: mailCommandContext.actions.markUnread,
+          move: mailCommandContext.actions.move,
+          openSnooze: mailCommandContext.actions.snooze
+            ? () => setPage("snooze")
+            : undefined,
+          trash: mailCommandContext.actions.trash,
+          openExternal: mailCommandContext.actions.openExternal,
+          translate: mailCommandContext.actions.translate,
+          copyEmail: mailCommandContext.actions.copyEmail,
+          comment: mailCommandContext.actions.comment,
+          toggleAutoArchive: senderCommandContext?.toggleAutoArchive,
+          unsubscribe: senderCommandContext?.unsubscribe,
+        },
+        allStarred: mailCommandContext.allStarred,
+        hasRead: mailCommandContext.hasRead,
+        hasUnread: mailCommandContext.hasUnread,
+        isAutoArchived: senderCommandContext?.isAutoArchived,
+        isAutoArchiveDisabled: senderCommandContext?.isAutoArchiveDisabled,
+        isUnsubscribeDisabled: senderCommandContext?.isUnsubscribeDisabled,
+        unsubscribeLabel: senderCommandContext?.unsubscribeLabel,
+        openExternalLabel: mailCommandContext.openExternalLabel,
+        targetCount: mailCommandContext.targetCount,
+        i18n,
+      })
+    : [];
 
-    return actions;
-  }, [threadId, onArchive]);
+  const actionCommands = mailCommandContext
+    ? [
+        ...mailCommands,
+        ...shortcutCommands.filter((command) =>
+          ALWAYS_VISIBLE_SHORTCUT_COMMANDS.has(command.id),
+        ),
+      ]
+    : shortcutCommands;
+  const themeCommands: Command[] = [
+    { theme: "dark", label: t`Set Theme: Dark`, icon: MoonIcon },
+    { theme: "light", label: t`Set Theme: Light`, icon: SunIcon },
+    { theme: "system", label: t`Set Theme: System`, icon: MonitorIcon },
+  ].map(({ theme, label, icon }) => ({
+    id: `theme-${theme}`,
+    label,
+    icon,
+    section: "settings",
+    keywords: ["theme", "appearance", "mode", theme],
+    action: () => setTheme(theme),
+  }));
+  const allCommands: Command[] = [
+    ...actionCommands,
+    {
+      id: "switch-accounts",
+      label: t`Switch accounts`,
+      icon: UsersIcon,
+      section: "accounts",
+      keywords: ["switch", "accounts", "email", "inbox"],
+      closeOnSelect: false,
+      action: () => setPage("accounts"),
+    },
+    ...commands,
+    ...themeCommands,
+  ];
+  if (feedbackEnabled) {
+    allCommands.push({
+      id: "send-feedback",
+      label: t`Send feedback`,
+      icon: MessageSquarePlusIcon,
+      section: "settings",
+      keywords: ["feedback", "bug", "report", "suggestion", "idea"],
+      action: () => setFeedbackOpen(true),
+    });
+  }
 
-  // combine action commands with dynamic commands
-  const allCommands = React.useMemo(
-    () => [...actionCommands, ...commands],
-    [actionCommands, commands],
-  );
+  const filteredCommands = !search.trim()
+    ? allCommands
+    : fuzzySearch(search, allCommands);
+  const groupedCommands = groupCommands(filteredCommands);
 
-  // filter commands with fuzzy search
-  const filteredCommands = React.useMemo(() => {
-    if (!search.trim()) {
-      return allCommands;
-    }
-    return fuzzySearch(search, allCommands);
-  }, [allCommands, search]);
-
-  // group commands by section
-  const groupedCommands = React.useMemo(() => {
-    const groups: Record<CommandSection, Command[]> = {
-      actions: [],
-      navigation: [],
-      rules: [],
-      accounts: [],
-      settings: [],
-    };
-
-    for (const command of filteredCommands) {
-      groups[command.section].push(command);
-    }
-
-    return groups;
-  }, [filteredCommands]);
-
-  // execute command
-  const executeCommand = React.useCallback((command: Command) => {
-    setOpen(false);
+  const executeCommand = (command: Command) => {
+    if (command.disabled) return;
     setSearch("");
+    if (command.closeOnSelect !== false) {
+      setOpen(false);
+      setPage("root");
+    }
     command.action();
-  }, []);
+    trackMailAction({ action: command.id, source: "palette" });
+  };
 
-  // memoized handlers to avoid re-renders
-  const handleOpenChange = React.useCallback((isOpen: boolean) => {
+  const handleOpenChange = (isOpen: boolean) => {
     setOpen(isOpen);
-    if (!isOpen) setSearch("");
-  }, []);
-
-  const commandProps = React.useMemo(
-    () => ({
-      // disable cmdk's built-in filter since we use custom fuzzy search
-      shouldFilter: false,
-      onKeyDown: (e: React.KeyboardEvent) => {
-        if (e.key !== "Escape") {
-          e.stopPropagation();
-        }
-      },
-    }),
-    [],
-  );
-
-  // keyboard shortcuts
-  React.useEffect(() => {
-    const down = (e: KeyboardEvent) => {
-      // cmd+k to toggle palette
-      if ((e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        setOpen((prev) => !prev);
-        return;
-      }
-
-      // don't handle other shortcuts when palette is open
-      if (open) return;
-
-      // escape to close email preview
-      if (e.key === "Escape") {
-        if (threadId) {
-          e.preventDefault();
-          showEmail(null);
-        }
-        return;
-      }
-
-      // only handle shortcuts when focus is on body
-      if (document?.activeElement?.tagName !== "BODY") return;
-
-      // e for archive
-      if ((e.key === "e" || e.key === "E") && !(e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        onArchive();
-        return;
-      }
-
-      // c for compose
-      if ((e.key === "c" || e.key === "C") && !(e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        onOpenComposeModal();
-        return;
-      }
-    };
-
-    document.addEventListener("keydown", down);
-
-    return () => {
-      document.removeEventListener("keydown", down);
-    };
-  }, [open, onArchive, onOpenComposeModal, threadId, showEmail]);
+    if (!isOpen) {
+      setPage("root");
+      setSearch("");
+    }
+  };
 
   return (
     <CommandDialog
       open={open}
       onOpenChange={handleOpenChange}
-      commandProps={commandProps}
+      onEscapeKeyDown={(event) => {
+        if (page === "root") return;
+        event.preventDefault();
+        setPage("root");
+        setSearch("");
+      }}
+      commandProps={{
+        // Disable cmdk's built-in filter since we use custom fuzzy search.
+        shouldFilter: false,
+        onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+          if (event.key !== "Escape") event.stopPropagation();
+        },
+      }}
     >
       <CommandInput
-        placeholder="Type a command or search..."
+        key={page}
+        autoFocus
+        placeholder={
+          {
+            root: t`Type a command or search...`,
+            snooze: t`When should it return? Try Friday at 3pm`,
+            accounts: t`Search accounts...`,
+          }[page]
+        }
         value={search}
         onValueChange={setSearch}
       />
       <CommandList>
-        {isLoading ? (
+        {page === "accounts" ? (
+          <AccountCommandList
+            search={search}
+            onClose={() => handleOpenChange(false)}
+            onBack={() => {
+              setPage("root");
+              setSearch("");
+            }}
+          />
+        ) : page === "snooze" && mailCommandContext?.actions.snooze ? (
+          <SnoozeCommandList
+            search={search}
+            onSnooze={mailCommandContext.actions.snooze}
+            onExecute={executeCommand}
+          />
+        ) : isLoading ? (
           <div className="flex items-center justify-center py-6">
             <Loader2Icon className="h-5 w-5 animate-spin text-muted-foreground" />
           </div>
         ) : (
           <>
-            <CommandEmpty>No results found.</CommandEmpty>
+            <CommandEmpty>{t`No results found.`}</CommandEmpty>
             {SECTION_ORDER.map((section, index) => {
               const sectionCommands = groupedCommands[section];
               if (sectionCommands.length === 0) return null;
@@ -218,24 +453,23 @@ export function CommandK() {
               return (
                 <React.Fragment key={section}>
                   {showSeparator && <CommandSeparator />}
-                  <CommandGroup heading={SECTION_LABELS[section]}>
+                  <CommandGroup heading={i18n._(SECTION_LABELS[section])}>
                     {sectionCommands.map((command) => (
                       <CommandItem
                         key={command.id}
                         value={`${command.id} ${command.label} ${command.keywords?.join(" ") || ""}`}
+                        disabled={command.disabled}
                         onSelect={() => executeCommand(command)}
                       >
                         {command.icon && (
                           <command.icon className="mr-2 h-4 w-4" />
                         )}
-                        <div className="flex flex-1 flex-col">
-                          <span>{command.label}</span>
-                          {command.description && (
-                            <span className="text-xs text-muted-foreground">
-                              {command.description}
-                            </span>
-                          )}
-                        </div>
+                        <span className="flex-1">{command.label}</span>
+                        {command.description && (
+                          <span className="ml-3 shrink-0 text-xs text-muted-foreground">
+                            {command.description}
+                          </span>
+                        )}
                         {command.shortcut && (
                           <CommandShortcut>{command.shortcut}</CommandShortcut>
                         )}
@@ -248,26 +482,20 @@ export function CommandK() {
           </>
         )}
       </CommandList>
-      <div className="flex items-center justify-center gap-4 border-t px-3 py-2 text-xs text-muted-foreground">
-        <span className="flex items-center gap-1">
-          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-            ↑↓
-          </kbd>
-          navigate
-        </span>
-        <span className="flex items-center gap-1">
-          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-            ↵
-          </kbd>
-          select
-        </span>
-        <span className="flex items-center gap-1">
-          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-            esc
-          </kbd>
-          close
-        </span>
-      </div>
     </CommandDialog>
   );
+}
+
+function groupCommands(commands: Command[]) {
+  const groups: Record<CommandSection, Command[]> = {
+    actions: [],
+    navigation: [],
+    rules: [],
+    accounts: [],
+    settings: [],
+  };
+
+  for (const command of commands) groups[command.section].push(command);
+
+  return groups;
 }

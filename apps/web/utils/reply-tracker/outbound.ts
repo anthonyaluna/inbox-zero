@@ -5,18 +5,33 @@ import prisma from "@/utils/prisma";
 import type { Logger } from "@/utils/logger";
 import { internalDateToDate, sortByInternalDate } from "@/utils/date";
 import type { EmailProvider } from "@/utils/email/types";
-import { applyThreadStatusLabel } from "./label-helpers";
-import { updateThreadTrackers } from "@/utils/reply-tracker/handle-conversation-status";
+import {
+  applyThreadStatusLabel,
+  removeConflictingThreadStatusLabels,
+} from "./label-helpers";
+import {
+  messageFailsStatusRuleConditions,
+  type StatusRuleConditions,
+  updateThreadTrackers,
+} from "@/utils/reply-tracker/handle-conversation-status";
+import { getSendAsEmails, isSentByUser } from "@/utils/email/send-as";
 import {
   CONVERSATION_STATUS_TYPES,
   type ConversationStatus,
+  isConversationStatusType,
 } from "@/utils/reply-tracker/conversation-status-config";
+import type { SystemType } from "@/generated/prisma/enums";
+import { isGroupRule, isStaticRule } from "@/utils/condition";
 import {
   acquireOutboundThreadStatusLock,
   clearOutboundThreadStatusLock,
   markOutboundThreadStatusProcessed,
 } from "@/utils/redis/outbound-thread-status";
-import { buildThreadStatusMessagesForLLM } from "@/utils/reply-tracker/thread-status-context";
+import {
+  buildThreadStatusMessagesForLLM,
+  excludeAssistantMessages,
+} from "@/utils/reply-tracker/thread-status-context";
+import { isFilebotConversationMessage } from "@/utils/filebot/is-filebot-email";
 
 export async function handleOutboundReply({
   emailAccount,
@@ -35,10 +50,17 @@ export async function handleOutboundReply({
     threadId: message.threadId,
   });
 
-  const enabledStatuses = await getEnabledStatuses({
+  if (
+    isFilebotConversationMessage({ userEmail: emailAccount.email, message })
+  ) {
+    logger.info("Skipping. Filing assistant message.");
+    return;
+  }
+
+  const enabledStatusRules = await getEnabledStatusRules({
     emailAccountId: emailAccount.id,
   });
-  if (!enabledStatuses.length) {
+  if (!enabledStatusRules.length) {
     logger.info("Outbound reply tracking disabled, skipping.");
     return;
   }
@@ -70,7 +92,10 @@ export async function handleOutboundReply({
 
     const { isLatest, sortedMessages } = isMessageLatestInThread(
       message,
-      threadMessages,
+      excludeAssistantMessages({
+        messages: threadMessages,
+        userEmail: emailAccount.email,
+      }),
     );
     if (!isLatest) {
       logger.info(
@@ -98,11 +123,54 @@ export async function handleOutboundReply({
 
     logger.info("AI determined thread status", { status: aiResult.status });
 
-    if (!enabledStatuses.includes(aiResult.status)) {
+    const statusRule = enabledStatusRules.find(
+      (rule) => rule.systemType === aiResult.status,
+    );
+    if (!statusRule) {
       logger.info(
         "Rule for determined status is disabled, skipping label application",
         { status: aiResult.status },
       );
+      return;
+    }
+
+    // Status rule conditions describe the other party, so they're checked
+    // against the latest message from them. A thread with no other sender yet
+    // (a new email the user sent) has nothing to check.
+    const conditionMessage =
+      isGroupRule(statusRule) || isStaticRule(statusRule)
+        ? await findLatestCorrespondentMessage({
+            sortedMessages,
+            emailAccount,
+            provider,
+            logger,
+          })
+        : undefined;
+    if (
+      conditionMessage &&
+      (await messageFailsStatusRuleConditions(statusRule, conditionMessage))
+    ) {
+      logger.info(
+        "Thread does not meet the determined status rule's conditions, clearing the previous status",
+        { status: aiResult.status },
+      );
+      await Promise.all([
+        removeConflictingThreadStatusLabels({
+          emailAccountId: emailAccount.id,
+          threadId: message.threadId,
+          systemType: null,
+          provider,
+          logger,
+        }),
+        updateThreadTrackers({
+          emailAccountId: emailAccount.id,
+          threadId: message.threadId,
+          messageId: message.id,
+          sentAt: internalDateToDate(message.internalDate),
+          status: null,
+        }),
+      ]);
+      processedSuccessfully = true;
       return;
     }
 
@@ -158,22 +226,58 @@ export async function handleOutboundReply({
   }
 }
 
-async function getEnabledStatuses({
+type StatusRule = StatusRuleConditions & { systemType: ConversationStatus };
+
+async function getEnabledStatusRules({
   emailAccountId,
 }: {
   emailAccountId: string;
-}): Promise<ConversationStatus[]> {
+}): Promise<StatusRule[]> {
   const enabledRules = await prisma.rule.findMany({
     where: {
       emailAccountId,
       systemType: { in: CONVERSATION_STATUS_TYPES },
       enabled: true,
     },
-    select: { systemType: true },
+    select: {
+      systemType: true,
+      groupId: true,
+      from: true,
+      to: true,
+      subject: true,
+      body: true,
+      instructions: true,
+      conditionalOperator: true,
+    },
   });
-  return enabledRules
-    .map((r) => r.systemType)
-    .filter((s): s is ConversationStatus => s != null);
+  return enabledRules.filter(
+    (
+      rule: StatusRuleConditions & { systemType: SystemType | null },
+    ): rule is StatusRule => isConversationStatusType(rule.systemType),
+  );
+}
+
+async function findLatestCorrespondentMessage({
+  sortedMessages,
+  emailAccount,
+  provider,
+  logger,
+}: {
+  sortedMessages: ParsedMessage[];
+  emailAccount: EmailAccountWithAI;
+  provider: EmailProvider;
+  logger: Logger;
+}) {
+  const sendAsEmails = await getSendAsEmails({
+    provider,
+    userEmail: emailAccount.email,
+    logger,
+  });
+  const userEmails = [emailAccount.email, ...sendAsEmails];
+
+  return sortedMessages.findLast(
+    (message) => !isSentByUser({ message, userEmails, provider }),
+  );
 }
 
 function isMessageLatestInThread(

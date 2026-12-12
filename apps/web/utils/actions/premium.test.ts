@@ -1,15 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getMockOrganizationMembership } from "@/__tests__/helpers";
+import { getStripePriceId } from "@/app/(app)/premium/config";
 import prisma from "@/utils/__mocks__/prisma";
 import {
+  adminChangePremiumStatusAction,
+  endStripeTrialAction,
   generateCheckoutSessionAction,
+  getBillingPortalUrlAction,
   updateStripeInvoiceEmailsAction,
 } from "./premium";
 
 const mocks = vi.hoisted(() => ({
+  createBillingPortalSession: vi.fn(),
   createCheckoutSession: vi.fn(),
+  retrieveSubscription: vi.fn(),
+  updateSubscription: vi.fn(),
 }));
 
 vi.mock("@/utils/prisma");
+vi.mock("@/utils/admin", () => ({ isAdmin: () => true }));
 vi.mock("@/utils/auth", () => ({
   auth: vi.fn(async () => ({
     user: { id: "user-1", email: "user@example.com" },
@@ -17,7 +26,12 @@ vi.mock("@/utils/auth", () => ({
 }));
 vi.mock("@/ee/billing/stripe", () => ({
   getStripe: () => ({
+    billingPortal: { sessions: { create: mocks.createBillingPortalSession } },
     checkout: { sessions: { create: mocks.createCheckoutSession } },
+    subscriptions: {
+      retrieve: mocks.retrieveSubscription,
+      update: mocks.updateSubscription,
+    },
   }),
 }));
 vi.mock("next/headers", () => ({
@@ -32,6 +46,7 @@ describe("updateStripeInvoiceEmailsAction", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
       premium: {
         id: "premium-1",
         stripeCustomerId: "cus_test",
@@ -55,6 +70,7 @@ describe("updateStripeInvoiceEmailsAction", () => {
 
   it("rejects a non-admin user", async () => {
     prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
       premium: {
         id: "premium-1",
         stripeCustomerId: "cus_test",
@@ -70,6 +86,7 @@ describe("updateStripeInvoiceEmailsAction", () => {
 
   it("rejects a user without a Stripe billing account", async () => {
     prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
       premium: {
         id: "premium-1",
         stripeCustomerId: null,
@@ -84,9 +101,281 @@ describe("updateStripeInvoiceEmailsAction", () => {
   });
 });
 
+describe("getBillingPortalUrlAction", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("rejects an organization member even when they are a plan admin", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      premium: {
+        id: "premium-1",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: "sub_test",
+        stripeSubscriptionItemId: "si_test",
+        stripeSubscriptionStatus: "active",
+        users: [{ _count: { emailAccounts: 1 } }],
+        admins: [{ id: "user-1" }, { id: "org-owner" }],
+      },
+      emailAccounts: [
+        {
+          members: [
+            getMockOrganizationMembership({
+              role: "member",
+              ownerUserId: "org-owner",
+              ownerPremiumId: "premium-1",
+            }),
+          ],
+        },
+      ],
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+    mocks.createBillingPortalSession.mockResolvedValue({
+      url: "https://billing.stripe.test",
+    });
+
+    const result = await getBillingPortalUrlAction({});
+
+    expect(result?.serverError).toBe("Not admin");
+    expect(mocks.createBillingPortalSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "admin",
+    "owner",
+  ])("allows an organization %s who is not a plan admin", async (role) => {
+    prisma.user.findUnique.mockResolvedValue({
+      premium: {
+        id: "premium-1",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: "sub_test",
+        stripeSubscriptionItemId: "si_test",
+        stripeSubscriptionStatus: "active",
+        users: [{ _count: { emailAccounts: 1 } }],
+        admins: [{ id: "another-user" }],
+      },
+      emailAccounts: [
+        {
+          members: [
+            getMockOrganizationMembership({
+              role,
+              ownerUserId: "another-user",
+              ownerPremiumId: "premium-1",
+            }),
+          ],
+        },
+      ],
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+    mocks.createBillingPortalSession.mockResolvedValue({
+      url: "https://billing.stripe.test",
+    });
+
+    const result = await getBillingPortalUrlAction({});
+
+    expect(result?.data).toEqual({ url: "https://billing.stripe.test" });
+  });
+
+  it("rejects a non-admin shared plan member", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
+      premium: {
+        id: "premium-1",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: "sub_test",
+        stripeSubscriptionItemId: "si_test",
+        stripeSubscriptionStatus: "active",
+        users: [{ _count: { emailAccounts: 1 } }],
+        admins: [{ id: "another-user" }],
+      },
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const result = await getBillingPortalUrlAction({ tier: "BASIC_MONTHLY" });
+
+    expect(result?.serverError).toBe("Not admin");
+    expect(mocks.retrieveSubscription).not.toHaveBeenCalled();
+    expect(mocks.createBillingPortalSession).not.toHaveBeenCalled();
+  });
+
+  it("allows the original owner of a legacy premium record", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
+      premium: {
+        id: "user-1",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: "sub_test",
+        stripeSubscriptionItemId: "si_test",
+        stripeSubscriptionStatus: "active",
+        users: [{ _count: { emailAccounts: 1 } }],
+        admins: [],
+      },
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+    mocks.createBillingPortalSession.mockResolvedValue({
+      url: "https://billing.stripe.test",
+    });
+
+    const result = await getBillingPortalUrlAction({});
+
+    expect(result?.data).toEqual({ url: "https://billing.stripe.test" });
+  });
+
+  it("rejects a member of a legacy shared plan without recorded admins", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
+      premium: {
+        id: "original-owner",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: "sub_test",
+        stripeSubscriptionItemId: "si_test",
+        stripeSubscriptionStatus: "active",
+        users: [
+          { _count: { emailAccounts: 1 } },
+          { _count: { emailAccounts: 1 } },
+        ],
+        admins: [],
+      },
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const result = await getBillingPortalUrlAction({});
+
+    expect(result?.serverError).toBe("Not admin");
+    expect(mocks.createBillingPortalSession).not.toHaveBeenCalled();
+  });
+
+  it("opens a plan-change session for the annual price on an existing monthly subscription", async () => {
+    prisma.user.findUnique.mockResolvedValue(
+      billingPortalUser({
+        stripeSubscriptionItemId: "si_stale",
+        emailAccountCount: 2,
+      }),
+    );
+    mocks.retrieveSubscription.mockResolvedValue(
+      stripeSubscription({ itemId: "si_live" }),
+    );
+    mocks.createBillingPortalSession.mockResolvedValue({
+      url: "https://billing.stripe.test/confirm-annual",
+    });
+
+    const result = await getBillingPortalUrlAction({
+      tier: "BASIC_ANNUALLY",
+    });
+
+    expect(result?.data).toEqual({
+      url: "https://billing.stripe.test/confirm-annual",
+    });
+    expect(mocks.createCheckoutSession).not.toHaveBeenCalled();
+    expect(mocks.createBillingPortalSession).toHaveBeenCalledWith({
+      customer: "cus_test",
+      return_url: "http://localhost:3000/premium",
+      flow_data: {
+        type: "subscription_update_confirm",
+        subscription_update_confirm: {
+          subscription: "sub_test",
+          items: [
+            {
+              id: "si_live",
+              price: getStripePriceId({ tier: "BASIC_ANNUALLY" }),
+              quantity: 2,
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  it("surfaces a portal session error without changing the subscription", async () => {
+    prisma.user.findUnique.mockResolvedValue(billingPortalUser());
+    mocks.retrieveSubscription.mockResolvedValue(stripeSubscription());
+    mocks.createBillingPortalSession.mockRejectedValue(
+      new Error("Stripe is temporarily unavailable"),
+    );
+
+    const result = await getBillingPortalUrlAction({
+      tier: "BASIC_ANNUALLY",
+    });
+
+    expect(result?.serverError).toBe("An unknown error occurred.");
+    expect(mocks.updateSubscription).not.toHaveBeenCalled();
+  });
+
+  it("does not guess a subscription item when the stored item is missing from a multi-item subscription", async () => {
+    prisma.user.findUnique.mockResolvedValue(
+      billingPortalUser({ stripeSubscriptionItemId: "si_stale" }),
+    );
+    mocks.retrieveSubscription.mockResolvedValue({
+      id: "sub_test",
+      status: "active",
+      items: {
+        data: [
+          { id: "si_addon", quantity: 1 },
+          { id: "si_live", quantity: 1 },
+        ],
+      },
+    });
+    mocks.createBillingPortalSession.mockResolvedValue({
+      url: "https://billing.stripe.test",
+    });
+
+    const result = await getBillingPortalUrlAction({
+      tier: "BASIC_ANNUALLY",
+    });
+
+    expect(result?.serverError).toBe(
+      "We couldn't change your plan. Your subscription has not been changed.",
+    );
+    expect(mocks.createBillingPortalSession).not.toHaveBeenCalled();
+    expect(mocks.updateSubscription).not.toHaveBeenCalled();
+  });
+});
+
+describe("endStripeTrialAction", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("rejects a non-admin shared plan member", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      emailAccounts: [],
+      premium: {
+        id: "premium-1",
+        stripeSubscriptionId: "sub_test",
+        stripeSubscriptionStatus: "trialing",
+        admins: [{ id: "another-user" }],
+      },
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const result = await endStripeTrialAction();
+
+    expect(result?.serverError).toBe("Not admin");
+    expect(mocks.updateSubscription).not.toHaveBeenCalled();
+  });
+});
+
 describe("generateCheckoutSessionAction", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("rejects a non-admin shared plan member", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      email: "user@example.com",
+      utms: null,
+      emailAccounts: [],
+      premium: {
+        id: "premium-1",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: null,
+        stripeSubscriptionStatus: null,
+        stripeEndedAt: null,
+        users: [{ _count: { emailAccounts: 1 } }],
+        admins: [{ id: "another-user" }],
+      },
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const result = await generateCheckoutSessionAction({
+      tier: "BASIC_MONTHLY",
+    });
+
+    expect(result?.serverError).toBe("Not admin");
+    expect(mocks.createCheckoutSession).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -99,7 +388,7 @@ describe("generateCheckoutSessionAction", () => {
     prisma.user.findUnique.mockResolvedValue({
       email: "user@example.com",
       utms: null,
-      _count: { emailAccounts: 2 },
+      emailAccounts: [],
       premium: {
         id: "premium-1",
         stripeCustomerId: "cus_test",
@@ -107,6 +396,7 @@ describe("generateCheckoutSessionAction", () => {
         stripeSubscriptionStatus: status,
         stripeEndedAt: endedAt,
         users: [{ _count: { emailAccounts: 2 } }],
+        admins: [{ id: "user-1" }],
       },
     } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
 
@@ -120,11 +410,11 @@ describe("generateCheckoutSessionAction", () => {
     expect(mocks.createCheckoutSession).not.toHaveBeenCalled();
   });
 
-  it("uses a stable idempotency key for concurrent checkout requests", async () => {
+  it("includes a trial and uses a stable idempotency key for concurrent first checkouts", async () => {
     prisma.user.findUnique.mockResolvedValue({
       email: "user@example.com",
       utms: null,
-      _count: { emailAccounts: 2 },
+      emailAccounts: [],
       premium: {
         id: "premium-1",
         stripeCustomerId: "cus_test",
@@ -132,6 +422,7 @@ describe("generateCheckoutSessionAction", () => {
         stripeSubscriptionStatus: null,
         stripeEndedAt: null,
         users: [{ _count: { emailAccounts: 2 } }],
+        admins: [{ id: "user-1" }],
       },
     } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
     mocks.createCheckoutSession.mockResolvedValue({
@@ -155,6 +446,46 @@ describe("generateCheckoutSessionAction", () => {
     expect(mocks.createCheckoutSession.mock.calls[0][1]).toEqual(
       mocks.createCheckoutSession.mock.calls[1][1],
     );
+    expect(
+      mocks.createCheckoutSession.mock.calls[0]?.[0].subscription_data,
+    ).toHaveProperty("trial_period_days", 7);
+  });
+
+  it("returns desktop checkouts to a page that works without a browser session", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      email: "user@example.com",
+      utms: null,
+      emailAccounts: [],
+      premium: {
+        id: "premium-1",
+        stripeCustomerId: "cus_test",
+        stripeSubscriptionId: null,
+        stripeSubscriptionStatus: null,
+        stripeEndedAt: null,
+        users: [{ _count: { emailAccounts: 1 } }],
+        admins: [{ id: "user-1" }],
+      },
+    } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+    mocks.createCheckoutSession.mockResolvedValue({
+      id: "cs_test",
+      url: "https://stripe.test",
+    });
+
+    await generateCheckoutSessionAction({
+      tier: "BASIC_MONTHLY",
+      fromDesktopApp: true,
+    });
+    await generateCheckoutSessionAction({ tier: "BASIC_MONTHLY" });
+
+    const [desktopParams] = mocks.createCheckoutSession.mock.calls[0];
+    const [webParams] = mocks.createCheckoutSession.mock.calls[1];
+    expect(new URL(desktopParams.success_url).pathname).toBe(
+      "/checkout-complete",
+    );
+    expect(new URL(desktopParams.cancel_url).pathname).toBe(
+      "/checkout-complete",
+    );
+    expect(new URL(webParams.success_url).pathname).toBe("/api/stripe/success");
   });
 
   it("uses a new idempotency key when the checkout quantity changes", async () => {
@@ -164,7 +495,7 @@ describe("generateCheckoutSessionAction", () => {
         ({
           email: "user@example.com",
           utms: null,
-          _count: { emailAccounts },
+          emailAccounts: [],
           premium: {
             id: "premium-1",
             stripeCustomerId: "cus_test",
@@ -172,6 +503,7 @@ describe("generateCheckoutSessionAction", () => {
             stripeSubscriptionStatus: null,
             stripeEndedAt: null,
             users: [{ _count: { emailAccounts } }],
+            admins: [{ id: "user-1" }],
           },
         }) as Awaited<ReturnType<typeof prisma.user.findUnique>>,
     );
@@ -189,11 +521,11 @@ describe("generateCheckoutSessionAction", () => {
     );
   });
 
-  it("allows a new checkout after the previous subscription has ended", async () => {
+  it("allows a new paid checkout after the previous subscription has ended", async () => {
     prisma.user.findUnique.mockResolvedValue({
       email: "user@example.com",
       utms: null,
-      _count: { emailAccounts: 2 },
+      emailAccounts: [],
       premium: {
         id: "premium-1",
         stripeCustomerId: "cus_test",
@@ -201,6 +533,7 @@ describe("generateCheckoutSessionAction", () => {
         stripeSubscriptionStatus: "canceled",
         stripeEndedAt: new Date(),
         users: [{ _count: { emailAccounts: 2 } }],
+        admins: [{ id: "user-1" }],
       },
     } as Awaited<ReturnType<typeof prisma.user.findUnique>>);
     mocks.createCheckoutSession.mockResolvedValue({
@@ -213,5 +546,103 @@ describe("generateCheckoutSessionAction", () => {
     });
 
     expect(result?.data).toEqual({ url: "https://stripe.test" });
+    expect(
+      mocks.createCheckoutSession.mock.calls[0]?.[0].subscription_data,
+    ).not.toHaveProperty("trial_period_days");
+  });
+});
+
+function billingPortalUser({
+  stripeSubscriptionItemId = "si_test",
+  emailAccountCount = 1,
+}: {
+  stripeSubscriptionItemId?: string;
+  emailAccountCount?: number;
+} = {}) {
+  return {
+    emailAccounts: [],
+    premium: {
+      id: "premium-1",
+      stripeCustomerId: "cus_test",
+      stripeSubscriptionId: "sub_test",
+      stripeSubscriptionItemId,
+      stripeSubscriptionStatus: "active",
+      users: [{ _count: { emailAccounts: emailAccountCount } }],
+      admins: [{ id: "user-1" }],
+    },
+  } as Awaited<ReturnType<typeof prisma.user.findUnique>>;
+}
+
+function stripeSubscription({
+  itemId = "si_live",
+  quantity = 1,
+}: {
+  itemId?: string;
+  quantity?: number;
+} = {}) {
+  return {
+    id: "sub_test",
+    status: "active",
+    items: {
+      data: [{ id: itemId, quantity }],
+    },
+  };
+}
+
+describe("adminChangePremiumStatusAction", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma.emailAccount.findUnique.mockResolvedValue(null);
+  });
+
+  it("saves a pending grant when the user has not signed up yet", async () => {
+    const result = await adminChangePremiumStatusAction({
+      email: "New.User@example.com",
+      period: "PLUS_ANNUALLY",
+      count: 2,
+      upgrade: true,
+    });
+
+    expect(result?.data).toEqual({ pending: true });
+    expect(prisma.emailAccount.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { email: "new.user@example.com" } }),
+    );
+    expect(prisma.pendingPremiumGrant.upsert).toHaveBeenCalledWith({
+      where: { email: "new.user@example.com" },
+      create: {
+        email: "new.user@example.com",
+        tier: "PLUS_ANNUALLY",
+        count: 2,
+        emailAccountsAccess: null,
+      },
+      update: { tier: "PLUS_ANNUALLY", count: 2, emailAccountsAccess: null },
+    });
+  });
+
+  it("removes a pending grant on downgrade before sign-up", async () => {
+    prisma.pendingPremiumGrant.deleteMany.mockResolvedValue({ count: 1 });
+
+    const result = await adminChangePremiumStatusAction({
+      email: "new.user@example.com",
+      period: "PLUS_ANNUALLY",
+      upgrade: false,
+    });
+
+    expect(result?.data).toEqual({ pending: true });
+    expect(prisma.pendingPremiumGrant.deleteMany).toHaveBeenCalledWith({
+      where: { email: "new.user@example.com" },
+    });
+  });
+
+  it("rejects a downgrade for an unknown email without a pending grant", async () => {
+    prisma.pendingPremiumGrant.deleteMany.mockResolvedValue({ count: 0 });
+
+    const result = await adminChangePremiumStatusAction({
+      email: "nobody@example.com",
+      period: "PLUS_ANNUALLY",
+      upgrade: false,
+    });
+
+    expect(result?.serverError).toBe("User not found");
   });
 });

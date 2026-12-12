@@ -23,14 +23,6 @@ export const CHANGEABLE_STATUSES: MeetingRecordingStatus[] = [
   MeetingRecordingStatus.SCHEDULED,
 ];
 
-// The bot is in the call with capture still underway. A recording still in one
-// of these states after the meeting's scheduled end means the call ran long and
-// the recording is wrapping up, not missing.
-export const STILL_CAPTURING_STATUSES: MeetingRecordingStatus[] = [
-  MeetingRecordingStatus.IN_CALL,
-  MeetingRecordingStatus.RECORDING,
-];
-
 // The bot engaged with the call (tried to join, or failed trying) but delivered
 // no media. A recording still in one of these states after the meeting ended
 // produced nothing.
@@ -40,20 +32,34 @@ export const NO_RECORDING_STATUSES: MeetingRecordingStatus[] = [
   MeetingRecordingStatus.FAILED,
 ];
 
-// The bot made it into the call, so media exists or is still being captured.
-// Meetings in these states must never be presented as "not recorded".
-export const CAPTURED_MEETING_STATUSES: MeetingRecordingStatus[] = [
-  ...STILL_CAPTURING_STATUSES,
+// The bot is still in the call, even if the calendar event's scheduled end has
+// passed. These meetings stay in the upcoming section until the provider
+// reports that the call ended.
+export const ACTIVE_CALL_STATUSES: MeetingRecordingStatus[] = [
+  MeetingRecordingStatus.IN_CALL,
+  MeetingRecordingStatus.RECORDING,
+];
+
+// These outcomes have useful details to show even when the calendar event's
+// scheduled end is still in the future.
+export const MEETING_DETAIL_STATUSES: MeetingRecordingStatus[] = [
   MeetingRecordingStatus.CALL_ENDED,
   MeetingRecordingStatus.DONE,
 ];
 
-// A booked bot is not a recorded meeting. The Recorded section only shows
-// calls the bot engaged with or that produced media; untouched scheduled
-// bookings are no-shows.
+// The bot made it into the call, so media exists or is still being captured.
+// Meetings in these states must never be presented as "not recorded".
+export const CAPTURED_MEETING_STATUSES: MeetingRecordingStatus[] = [
+  ...ACTIVE_CALL_STATUSES,
+  ...MEETING_DETAIL_STATUSES,
+];
+
+// A booked bot is not a recorded meeting. Once the scheduled event has ended,
+// show failed attempts and calls whose capture has actually concluded; active
+// calls stay in the upcoming section.
 export const RECORDED_SECTION_STATUSES: MeetingRecordingStatus[] = [
   ...NO_RECORDING_STATUSES,
-  ...CAPTURED_MEETING_STATUSES,
+  ...MEETING_DETAIL_STATUSES,
 ];
 
 // Rank orders the lifecycle so replayed or out-of-order webhooks can only ever

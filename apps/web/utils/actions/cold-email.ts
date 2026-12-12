@@ -1,7 +1,6 @@
 "use server";
 
 import prisma from "@/utils/prisma";
-import { GroupItemSource } from "@/generated/prisma/enums";
 import { isColdEmail } from "@/utils/cold-email/is-cold-email";
 import {
   coldEmailBlockerBody,
@@ -10,10 +9,9 @@ import {
 import { actionClient } from "@/utils/actions/safe-action";
 import { SafeError } from "@/utils/error";
 import { createEmailProvider } from "@/utils/email/provider";
-import type { EmailProvider } from "@/utils/email/types";
 import { getColdEmailRule } from "@/utils/cold-email/cold-email-rule";
 import { internalDateToDate } from "@/utils/date";
-import { saveLearnedPattern } from "@/utils/rule/learned-patterns";
+import { markSenderNotCold } from "@/utils/cold-email/mark-not-cold";
 import { emailToContentForAI } from "@/utils/ai/content-sanitizer";
 
 export const markNotColdEmailAction = actionClient
@@ -22,56 +20,17 @@ export const markNotColdEmailAction = actionClient
   .action(
     async ({
       ctx: { emailAccountId, provider, logger },
-      parsedInput: { sender },
+      parsedInput: { senderId },
     }) => {
-      const [emailProvider, coldEmailRule] = await Promise.all([
-        createEmailProvider({
-          emailAccountId,
-          provider,
-          logger,
-        }),
-        getColdEmailRule(emailAccountId),
-      ]);
-
-      if (!coldEmailRule) {
-        throw new SafeError("Cold email rule not found");
-      }
-
-      await Promise.all([
-        // Mark as excluded so AI doesn't match it again
-        saveLearnedPattern({
-          emailAccountId,
-          from: sender,
-          ruleId: coldEmailRule.id,
-          exclude: true,
-          logger,
-          source: GroupItemSource.USER,
-        }),
-        removeColdEmailLabelFromSender(emailProvider, sender, coldEmailRule),
-      ]);
+      await markSenderNotCold({
+        emailAccountId,
+        senderId,
+        logger,
+        getEmailProvider: () =>
+          createEmailProvider({ emailAccountId, provider, logger }),
+      });
     },
   );
-
-async function removeColdEmailLabelFromSender(
-  emailProvider: EmailProvider,
-  sender: string,
-  coldEmailRule: { actions: { labelId: string | null }[] },
-) {
-  const labelIds = coldEmailRule.actions
-    .map((action) => action.labelId)
-    .filter((id): id is string => Boolean(id));
-
-  if (labelIds.length === 0) return;
-
-  const { threads } = await emailProvider.getThreadsWithQuery({
-    query: { fromEmail: sender },
-    maxResults: 100,
-  });
-
-  for (const thread of threads) {
-    await emailProvider.removeThreadLabels(thread.id, labelIds);
-  }
-}
 
 export const testColdEmailAction = actionClient
   .metadata({ name: "testColdEmail" })
@@ -130,6 +89,7 @@ export const testColdEmailAction = actionClient
         provider: emailProvider,
         modelType: "chat",
         coldEmailRule,
+        logger,
       });
 
       return response;

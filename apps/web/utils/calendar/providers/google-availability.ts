@@ -1,4 +1,5 @@
 import type { calendar_v3 } from "@googleapis/calendar";
+import chunk from "lodash/chunk";
 import type { Logger } from "@/utils/logger";
 import { getCalendarClientWithRefresh } from "../client";
 import type {
@@ -9,6 +10,11 @@ import {
   CalendarAvailabilityError,
   getCalendarAvailabilityErrorLogContext,
 } from "../availability-error";
+
+// Google answers only this many calendars per free/busy request and returns
+// tooManyCalendarsRequested for the rest, even though the documented
+// calendarExpansionMax is 50.
+const MAX_FREEBUSY_CALENDARS = 20;
 
 async function fetchGoogleCalendarBusyPeriods({
   calendarClient,
@@ -26,38 +32,45 @@ async function fetchGoogleCalendarBusyPeriods({
   failOnCalendarError?: boolean;
 }): Promise<BusyPeriod[]> {
   try {
-    const response = await calendarClient.freebusy.query({
-      requestBody: {
-        timeMin,
-        timeMax,
-        items: calendarIds.map((id) => ({ id })),
-      },
-    });
+    const responses = await Promise.all(
+      chunk(calendarIds, MAX_FREEBUSY_CALENDARS).map((ids) =>
+        calendarClient.freebusy.query({
+          requestBody: {
+            timeMin,
+            timeMax,
+            items: ids.map((id) => ({ id })),
+          },
+        }),
+      ),
+    );
 
     const busyPeriods: BusyPeriod[] = [];
 
-    if (response.data.calendars) {
+    for (const response of responses) {
       for (const [_calendarId, calendar] of Object.entries(
-        response.data.calendars,
+        response.data.calendars ?? {},
       )) {
         if (calendar.errors?.length) {
-          logger.error("Google Calendar returned availability errors", {
-            ...getCalendarAvailabilityErrorLogContext(
-              new CalendarAvailabilityError({
-                provider: "google",
-                calendarErrors: [
-                  { calendarId: _calendarId, errors: calendar.errors },
-                ],
-              }),
-            ),
+          const availabilityError = new CalendarAvailabilityError({
+            provider: "google",
+            calendarErrors: [
+              { calendarId: _calendarId, errors: calendar.errors },
+            ],
           });
-          if (failOnCalendarError) {
-            throw new CalendarAvailabilityError({
-              provider: "google",
-              calendarErrors: [
-                { calendarId: _calendarId, errors: calendar.errors },
-              ],
+          const logContext =
+            getCalendarAvailabilityErrorLogContext(availabilityError);
+          const calendarIsMissing = isMissingCalendar(calendar.errors);
+
+          if (calendarIsMissing) {
+            logger.warn("Skipping unavailable Google calendar", logContext);
+          } else {
+            logger.error("Google Calendar returned availability errors", {
+              ...logContext,
             });
+          }
+
+          if (failOnCalendarError && !calendarIsMissing) {
+            throw availabilityError;
           }
           continue;
         }
@@ -127,4 +140,8 @@ export function createGoogleAvailabilityProvider(
       });
     },
   };
+}
+
+function isMissingCalendar(errors: calendar_v3.Schema$Error[]) {
+  return errors.every((error) => error.reason === "notFound");
 }

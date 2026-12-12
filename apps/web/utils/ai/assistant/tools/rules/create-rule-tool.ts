@@ -1,10 +1,8 @@
 import { type InferUITool, tool } from "ai";
 import type { Logger } from "@/utils/logger";
 import { createRuleSchema } from "@/utils/ai/rule/create-rule-schema";
-import {
-  createRule,
-  outboundActionsNeedChatRiskConfirmation,
-} from "@/utils/rule/rule";
+import { actionsNeedChatRiskConfirmation, createRule } from "@/utils/rule/rule";
+import { isDuplicateError } from "@/utils/prisma-helpers";
 import {
   findSenderOnlyOverlapConflict,
   formatSenderOnlyOverlapError,
@@ -20,6 +18,7 @@ export const createRuleTool = ({
   email,
   emailAccountId,
   provider,
+  integrationActionsEnabled,
   logger,
   setRuleReadState,
   onRulesStateExposed,
@@ -27,13 +26,15 @@ export const createRuleTool = ({
   email: string;
   emailAccountId: string;
   provider: string;
+  integrationActionsEnabled?: boolean;
   logger: Logger;
   setRuleReadState?: (state: RuleReadState) => void;
   onRulesStateExposed?: (rulesRevision: number) => void;
 }) =>
   tool({
-    description: "Create a new rule.",
-    inputSchema: createRuleSchema(provider),
+    description:
+      "Create a new rule. Ask what action to take if the user has not specified one.",
+    inputSchema: createRuleSchema(provider, integrationActionsEnabled),
     execute: async ({ name, condition, actions }) => {
       trackRuleToolCall({ tool: "create_rule", email, logger });
 
@@ -63,7 +64,7 @@ export const createRuleTool = ({
         );
 
         const { needsConfirmation, riskMessages } =
-          outboundActionsNeedChatRiskConfirmation(resultPayload);
+          actionsNeedChatRiskConfirmation(resultPayload);
 
         if (needsConfirmation) {
           return {
@@ -81,7 +82,6 @@ export const createRuleTool = ({
           provider,
           runOnThreads: true,
           logger,
-          enablement: { source: "chat" },
         });
 
         const snapshot = await loadRuleSnapshotAfterWrite({
@@ -100,6 +100,14 @@ export const createRuleTool = ({
           currentRule,
         };
       } catch (error) {
+        if (isDuplicateError(error, "name")) {
+          logger.warn("Rule name already exists", { ruleName: name });
+          return {
+            success: false,
+            error: `No rule was created. A rule named "${name}" already exists. Update that rule instead, or create this one with a different name.`,
+          };
+        }
+
         const message = error instanceof Error ? error.message : String(error);
 
         logger.error("Failed to create rule", { error });

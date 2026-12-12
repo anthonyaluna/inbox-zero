@@ -34,15 +34,37 @@ ${info.map((i) => `<${i.label}>${i.value}</${i.label}>`).join("\n")}
 </user_info>`.trim();
 };
 
+export function getUserAboutPrompt(about: string | null | undefined) {
+  return about
+    ? `Context about the user:
+
+<userAbout>
+${about}
+</userAbout>
+`
+    : "";
+}
+
+export function getWritingStylePrompt(writingStyle: string | null | undefined) {
+  return writingStyle
+    ? `Writing style:
+
+<writing_style>
+${writingStyle}
+</writing_style>
+`
+    : "";
+}
+
 export const getUserRulesPrompt = ({
   rules,
 }: {
-  rules: { name: string; instructions: string }[];
+  rules: { selectionId?: string; name: string; instructions: string }[];
 }) => `<user_rules>
 ${rules
   .map(
     (rule) => `<rule>
-  <name>${rule.name}</name>
+${rule.selectionId ? `  <id>${rule.selectionId}</id>\n` : ""}  <name>${rule.name}</name>
   <criteria>${rule.instructions}</criteria>
 </rule>`,
   )

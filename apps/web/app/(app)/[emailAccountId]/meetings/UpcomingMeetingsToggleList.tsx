@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { CalendarIcon } from "lucide-react";
 import { useAction } from "next-safe-action/hooks";
 import { ListCard } from "@/components/ListCard";
@@ -19,7 +20,9 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import type { GetMeetingRecorderUpcomingResponse } from "@/app/api/user/meeting-recorder/upcoming/route";
 import { MeetingListItem } from "@/app/(app)/[emailAccountId]/meetings/MeetingListItem";
+import { MEETING_DETAIL_STATUSES } from "@/utils/meeting-recorder/recording-lifecycle";
 import { useMeetingRecorderUpcoming } from "@/hooks/useMeetingRecorder";
+import { useProductAnalytics } from "@/hooks/useProductAnalytics";
 import { setMeetingJoinOverrideAction } from "@/utils/actions/meeting-recorder";
 import { getActionErrorMessage } from "@/utils/error";
 
@@ -27,9 +30,13 @@ type UpcomingEvent = GetMeetingRecorderUpcomingResponse["events"][number];
 
 export function UpcomingMeetingsToggleList({
   emailAccountId,
+  onOpenMeeting,
 }: {
   emailAccountId: string;
+  onOpenMeeting: (meetingId: string) => void;
 }) {
+  const { t } = useLingui();
+  const analytics = useProductAnalytics();
   const { data, isLoading, error, mutate } =
     useMeetingRecorderUpcoming(emailAccountId);
   const [pendingEventId, setPendingEventId] = useState<string | null>(null);
@@ -40,7 +47,7 @@ export function UpcomingMeetingsToggleList({
       onError: ({ error }) => {
         toastError({
           description: getActionErrorMessage(error, {
-            prefix: "Failed to update this meeting",
+            prefix: t`Failed to update this meeting`,
           }),
         });
       },
@@ -52,6 +59,9 @@ export function UpcomingMeetingsToggleList({
   );
 
   const toggleEvent = (event: UpcomingEvent, join: boolean) => {
+    analytics.captureAction("meeting_recorder_join_override_toggled", {
+      join,
+    });
     setPendingEventId(event.id);
     execute({ join, calendarEventId: event.id });
   };
@@ -61,7 +71,9 @@ export function UpcomingMeetingsToggleList({
 
   return (
     <div>
-      <TypographyH3>Up next</TypographyH3>
+      <TypographyH3>
+        <Trans>Up next</Trans>
+      </TypographyH3>
 
       <LoadingContent
         loading={isLoading}
@@ -70,10 +82,16 @@ export function UpcomingMeetingsToggleList({
       >
         {isLocked && (
           <Alert className="mt-4">
-            <AlertTitle>Meeting recording requires the Plus plan</AlertTitle>
+            <AlertTitle>
+              <Trans>Meeting recording requires the Plus plan</Trans>
+            </AlertTitle>
             <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-              Upgrade to have meetings recorded and summarized automatically.
-              <UpgradeToPlusButton tooltip="Upgrade to the Plus plan to record and summarize your meetings." />
+              <Trans>
+                Upgrade to have meetings recorded and summarized automatically.
+              </Trans>
+              <UpgradeToPlusButton
+                tooltip={t`Upgrade to the Plus plan to record and summarize your meetings.`}
+              />
             </AlertDescription>
           </Alert>
         )}
@@ -84,13 +102,21 @@ export function UpcomingMeetingsToggleList({
               <EmptyMedia variant="icon">
                 <CalendarIcon />
               </EmptyMedia>
-              <EmptyTitle>No upcoming calls with a video link</EmptyTitle>
+              <EmptyTitle>
+                <Trans>No upcoming calls with a video link</Trans>
+              </EmptyTitle>
             </EmptyHeader>
           </Empty>
         ) : (
           <ListCard className="mt-4">
             {events.map((event) => {
               const joining = isJoining(event);
+              const detailMeetingId =
+                event.meetingId &&
+                event.recordingStatus &&
+                MEETING_DETAIL_STATUSES.includes(event.recordingStatus)
+                  ? event.meetingId
+                  : null;
 
               return (
                 <MeetingListItem
@@ -100,18 +126,25 @@ export function UpcomingMeetingsToggleList({
                   endTime={event.endTime}
                   status={event.recordingStatus}
                   failureReason={event.failureReason}
+                  onClick={
+                    detailMeetingId
+                      ? () => onOpenMeeting(detailMeetingId)
+                      : undefined
+                  }
                 >
-                  <Toggle
-                    name={`join-${event.id}`}
-                    ariaLabel={`Record ${event.title}`}
-                    enabled={joining}
-                    // A downgraded user must still be able to cancel a booked
-                    // meeting; only creating a new booking is gated.
-                    disabled={
-                      pendingEventId === event.id || (isLocked && !joining)
-                    }
-                    onChange={(join) => toggleEvent(event, join)}
-                  />
+                  {!detailMeetingId && (
+                    <Toggle
+                      name={`join-${event.id}`}
+                      ariaLabel={t`Record ${event.title}`}
+                      enabled={joining}
+                      // A downgraded user must still be able to cancel a booked
+                      // meeting; only creating a new booking is gated.
+                      disabled={
+                        pendingEventId === event.id || (isLocked && !joining)
+                      }
+                      onChange={(join) => toggleEvent(event, join)}
+                    />
+                  )}
                 </MeetingListItem>
               );
             })}

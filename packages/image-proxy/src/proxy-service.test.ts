@@ -115,6 +115,40 @@ describe("handleImageProxyRequest", () => {
     expect(response.headers.get("cache-control")).toContain("s-maxage=3600");
   });
 
+  it.each([
+    false,
+    true,
+  ])("strips upstream middleware headers (cached: %s)", async (cached) => {
+    const upstream = new Response("image-bytes", {
+      headers: {
+        "content-type": "image/png",
+        etag: '"image-version"',
+        "x-middleware-rewrite": "https://upstream.example.com/internal",
+        "x-middleware-next": "1",
+        "x-middleware-set-cookie": "session=upstream",
+      },
+    });
+    const response = await handleImageProxyRequest(
+      new Request(
+        "https://proxy.example.com/proxy?u=https%3A%2F%2Fcdn.example.com%2Fphoto.png",
+      ),
+      {},
+      {
+        ...(cached
+          ? { cache: { match: async () => upstream, put: vi.fn() } }
+          : {}),
+        fetchImpl: vi.fn().mockResolvedValue(upstream) as typeof fetch,
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-middleware-rewrite")).toBeNull();
+    expect(response.headers.get("x-middleware-next")).toBeNull();
+    expect(response.headers.get("x-middleware-set-cookie")).toBeNull();
+    expect(response.headers.get("etag")).toBe('"image-version"');
+    await expect(response.text()).resolves.toBe("image-bytes");
+  });
+
   it("returns a configuration error when signed mode is required without a secret", async () => {
     const response = await handleImageProxyRequest(
       new Request(
@@ -132,7 +166,10 @@ describe("handleImageProxyRequest", () => {
   it("returns cached responses without hitting upstream fetch", async () => {
     const cachedResponse = new Response("cached-image", {
       status: 200,
-      headers: { "content-type": "image/png" },
+      headers: {
+        "content-type": "image/png",
+        "cross-origin-resource-policy": "same-site",
+      },
     });
     const cache = {
       match: vi.fn().mockResolvedValue(cachedResponse),
@@ -151,8 +188,52 @@ describe("handleImageProxyRequest", () => {
       },
     );
 
-    expect(response).toBe(cachedResponse);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+    expect(response.headers.get("cross-origin-resource-policy")).toBe(
+      "cross-origin",
+    );
+    expect(cachedResponse.headers.get("cross-origin-resource-policy")).toBe(
+      "same-site",
+    );
+    await expect(response.text()).resolves.toBe("cached-image");
     expect(cache.match).toHaveBeenCalledTimes(1);
+    expect(upstreamFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "GET",
+    "HEAD",
+  ] as const)("rejects cached SVG responses for %s requests", async (method) => {
+    const cachedResponse = new Response(
+      method === "GET" ? "cached-svg" : null,
+      {
+        status: 200,
+        headers: { "content-type": "image/svg+xml; charset=utf-8" },
+      },
+    );
+    const cache = {
+      match: vi.fn().mockResolvedValue(cachedResponse),
+      put: vi.fn(),
+    };
+    const upstreamFetch = vi.fn();
+
+    const response = await handleImageProxyRequest(
+      new Request(
+        "https://proxy.example.com/proxy?u=https%3A%2F%2Fcdn.example.com%2Fphoto.png",
+        { method },
+      ),
+      {},
+      {
+        cache,
+        fetchImpl: upstreamFetch as typeof fetch,
+      },
+    );
+
+    expect(response.status).toBe(415);
+    await expect(response.text()).resolves.toBe("Unsupported content type");
+    expect(cache.match).toHaveBeenCalledTimes(1);
+    expect(cache.put).not.toHaveBeenCalled();
     expect(upstreamFetch).not.toHaveBeenCalled();
   });
 
@@ -179,6 +260,9 @@ describe("handleImageProxyRequest", () => {
     );
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("cross-origin-resource-policy")).toBe(
+      "cross-origin",
+    );
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
   });
 
@@ -274,6 +358,73 @@ describe("handleImageProxyRequest", () => {
     await expect(response.text()).resolves.toBe("Invalid proxy signature");
   });
 
+  it("logs why a 403 was returned so its cause can be told apart", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(
+      new Date("2026-04-03T10:00:00.000Z").getTime(),
+    );
+    const proxyUrl = await buildSignedAssetProxyUrl({
+      assetUrl: "https://cdn.example.com/photo.png",
+      proxyBaseUrl: "https://proxy.example.com/proxy",
+      signingSecret: "test-signing-secret",
+      ttlSeconds: 300,
+      now: new Date("2026-04-03T10:00:00.000Z"),
+    });
+    const tamperedProxyUrl = new URL(proxyUrl);
+    tamperedProxyUrl.searchParams.set("s", "invalid-signature");
+    const logger = { warn: vi.fn() };
+    const request = (url: string | URL, upstream?: Response) =>
+      handleImageProxyRequest(
+        new Request(url),
+        { signingSecret: "test-signing-secret" },
+        {
+          fetchImpl: vi.fn().mockResolvedValue(upstream) as typeof fetch,
+          logger,
+        },
+      );
+
+    await request(tamperedProxyUrl);
+    await request(
+      proxyUrl,
+      new Response("denied", { status: 403, statusText: "Forbidden" }),
+    );
+    await request(
+      proxyUrl,
+      new Response("Blocked upstream host", {
+        status: 403,
+        statusText: "Blocked upstream host",
+      }),
+    );
+
+    expect(logger.warn.mock.calls).toEqual([
+      [
+        "Image proxy request rejected",
+        {
+          reason: "Invalid proxy signature",
+          status: 403,
+          upstreamHost: "cdn.example.com",
+        },
+      ],
+      [
+        "Image proxy request rejected",
+        {
+          reason: "Upstream fetch failed",
+          status: 403,
+          upstreamHost: "cdn.example.com",
+          detail: "Forbidden",
+        },
+      ],
+      [
+        "Image proxy request rejected",
+        {
+          reason: "Upstream fetch failed",
+          status: 403,
+          upstreamHost: "cdn.example.com",
+          detail: "Blocked upstream host",
+        },
+      ],
+    ]);
+  });
+
   it("returns upstream failures without caching them", async () => {
     const cache = {
       match: vi.fn().mockResolvedValue(undefined),
@@ -317,6 +468,60 @@ describe("handleImageProxyRequest", () => {
 
     expect(response.status).toBe(415);
     await expect(response.text()).resolves.toBe("Unsupported content type");
+  });
+
+  it.each([
+    "GET",
+    "HEAD",
+  ] as const)("rejects fresh parameterized SVG content for %s requests without caching it", async (method) => {
+    const cache = {
+      match: vi.fn().mockResolvedValue(undefined),
+      put: vi.fn(),
+    };
+    const upstreamFetch = vi.fn().mockResolvedValue(
+      new Response(method === "GET" ? "<svg></svg>" : null, {
+        status: 200,
+        headers: { "content-type": "Image/SvG+XmL; charset=UTF-8" },
+      }),
+    );
+
+    const response = await handleImageProxyRequest(
+      new Request(
+        "https://proxy.example.com/proxy?u=https%3A%2F%2Fcdn.example.com%2Fphoto.png",
+        { method },
+      ),
+      {},
+      {
+        cache,
+        fetchImpl: upstreamFetch as typeof fetch,
+      },
+    );
+
+    expect(response.status).toBe(415);
+    await expect(response.text()).resolves.toBe("Unsupported content type");
+    expect(upstreamFetch).toHaveBeenCalledTimes(1);
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it("continues to proxy passive font content", async () => {
+    const response = await handleImageProxyRequest(
+      new Request(
+        "https://proxy.example.com/proxy?u=https%3A%2F%2Fcdn.example.com%2Ffont.woff2",
+      ),
+      {},
+      {
+        fetchImpl: vi.fn().mockResolvedValue(
+          new Response("font-bytes", {
+            status: 200,
+            headers: { "content-type": "font/woff2" },
+          }),
+        ) as typeof fetch,
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("font/woff2");
+    await expect(response.text()).resolves.toBe("font-bytes");
   });
 
   it("blocks redirects to local targets", async () => {

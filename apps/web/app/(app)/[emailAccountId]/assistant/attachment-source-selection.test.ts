@@ -1,3 +1,4 @@
+import { setupI18n } from "@lingui/core";
 import { describe, expect, it } from "vitest";
 import { AttachmentSourceType } from "@/generated/prisma/enums";
 import {
@@ -10,7 +11,35 @@ import {
   buildDriveSourceChildrenMap,
   driveSourceSelection,
   getAttachmentSourceNodeSelection,
+  formatAttachmentSourceCount,
 } from "./attachment-source-selection";
+
+describe("formatAttachmentSourceCount", () => {
+  const i18n = setupI18n({ locale: "en", messages: { en: {} } });
+
+  it.each([
+    [0, 0, ""],
+    [1, 0, "1 folder"],
+    [3, 0, "3 folders"],
+    [0, 1, "1 file"],
+    [0, 3, "3 files"],
+    [1, 1, "1 folder, 1 file"],
+    [1, 2, "1 folder, 2 files"],
+    [2, 1, "2 folders, 1 file"],
+    [2, 3, "2 folders, 3 files"],
+  ])("formats %i folders and %i files as %s", (folders, files, expected) => {
+    const sources = [
+      ...Array.from({ length: files }, (_, i) =>
+        source(`file-${i}`, "Demo.pdf"),
+      ),
+      ...Array.from({ length: folders }, (_, i) =>
+        source(`folder-${i}`, "Demo Folder", AttachmentSourceType.FOLDER),
+      ),
+    ];
+
+    expect(formatAttachmentSourceCount(i18n, sources)).toBe(expected);
+  });
+});
 
 describe("attachment source selection", () => {
   it("selects a recursive folder source once", () => {

@@ -1,3 +1,9 @@
+import type {
+  CalendarInvitation,
+  InvitationResponse,
+  InvitationEvent,
+} from "@/utils/calendar/invitations/parser";
+import { SafeError } from "@/utils/error";
 import type { calendar_v3 } from "@googleapis/calendar";
 import { randomUUID } from "node:crypto";
 import { BookingLinkLocationType } from "@/generated/prisma/enums";
@@ -85,8 +91,11 @@ export class GoogleCalendarEventProvider implements CalendarEventProvider {
     timeMax?: Date;
     maxResults?: number;
   }): Promise<CalendarEvent[]> {
+    this.logger.info("Starting Google calendar client setup");
     const client = await this.getClient();
+    this.logger.info("Completed Google calendar client setup");
 
+    this.logger.info("Starting Google calendar events request");
     const response = await client.events.list({
       calendarId: "primary",
       timeMin: timeMin?.toISOString(),
@@ -97,8 +106,74 @@ export class GoogleCalendarEventProvider implements CalendarEventProvider {
     });
 
     const events = response.data.items || [];
+    this.logger.info("Completed Google calendar events request", {
+      eventCount: events.length,
+    });
 
     return events.map((event) => this.parseEvent(event));
+  }
+
+  // Google Calendar keeps the organizer's UID, so it does not need the mailbox
+  // event id that Outlook relies on.
+  async findInvitationEvent(
+    invitation: CalendarInvitation,
+  ): Promise<InvitationEvent | null> {
+    // An exception must never accidentally update the whole recurring series.
+    if (invitation.recurrenceId) return null;
+    const client = await this.getClient();
+    let pageToken: string | undefined;
+    let event: calendar_v3.Schema$Event | undefined;
+    do {
+      const { data } = await client.events.list({
+        calendarId: "primary",
+        iCalUID: invitation.uid,
+        showDeleted: true,
+        maxResults: 2500,
+        pageToken,
+      });
+      for (const candidate of data.items ?? []) {
+        if (candidate.recurringEventId) continue;
+        if (event) return null;
+        event = candidate;
+      }
+      pageToken = data.nextPageToken ?? undefined;
+    } while (pageToken);
+    if (!event) return null;
+    if (event.status === "cancelled")
+      throw new SafeError("This event has been cancelled.");
+    if (
+      !event.id ||
+      event.organizer?.self ||
+      event.organizer?.email?.toLowerCase() !== invitation.organizer
+    )
+      return null;
+    const attendee = event.attendees?.find(
+      (attendee) =>
+        attendee.self && attendee.email?.toLowerCase() === invitation.attendee,
+    );
+    if (!attendee) return null;
+    if ((event.sequence ?? 0) !== invitation.sequence)
+      throw new SafeError(
+        "This invitation has changed. Please respond to the latest invitation in your calendar.",
+      );
+    return { id: event.id, response: attendee.responseStatus ?? null };
+  }
+
+  async respondToInvitation(
+    eventId: string,
+    invitation: CalendarInvitation,
+    response: InvitationResponse,
+  ) {
+    const client = await this.getClient();
+    await client.events.patch({
+      calendarId: "primary",
+      eventId,
+      sendUpdates: "all",
+      requestBody: {
+        attendeesOmitted: true,
+        attendees: [{ email: invitation.attendee, responseStatus: response }],
+      },
+    });
   }
 
   async createEvent(
@@ -183,6 +258,8 @@ export class GoogleCalendarEventProvider implements CalendarEventProvider {
   }
 
   private parseEvent(event: calendar_v3.Schema$Event) {
+    // Google sends all-day events with a start date and no start time.
+    const isAllDay = !!event.start?.date && !event.start?.dateTime;
     const startTime = new Date(
       event.start?.dateTime || event.start?.date || Date.now(),
     );
@@ -211,14 +288,27 @@ export class GoogleCalendarEventProvider implements CalendarEventProvider {
       videoConferenceLink,
       startTime,
       endTime,
+      ...(isAllDay ? { isAllDay: true } : {}),
       organizerEmail: event.organizer?.email ?? undefined,
       isOrganizer: event.organizer?.self ?? undefined,
+      userDeclined: getSelfDeclined(event.attendees),
       attendees:
         event.attendees?.map((attendee) => ({
           email: attendee.email || "",
           name: attendee.displayName ?? undefined,
           declined: attendee.responseStatus === "declined",
+          ...(attendee.self ? { self: true } : {}),
         })) || [],
     };
   }
+}
+
+// Unknown (undefined) when the calendar's own entry or its response is missing.
+function getSelfDeclined(
+  attendees: calendar_v3.Schema$EventAttendee[] | undefined,
+): boolean | undefined {
+  const responseStatus = attendees?.find(
+    (attendee) => attendee.self,
+  )?.responseStatus;
+  return responseStatus ? responseStatus === "declined" : undefined;
 }

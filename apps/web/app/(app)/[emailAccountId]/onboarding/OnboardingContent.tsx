@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { StepWho } from "@/app/(app)/[emailAccountId]/onboarding/StepWho";
+import { StepWelcome } from "@/app/(app)/[emailAccountId]/onboarding/StepWelcome";
 import { StepChat } from "@/app/(app)/[emailAccountId]/onboarding/StepChat";
 import { StepEmailsSorted } from "@/app/(app)/[emailAccountId]/onboarding/StepEmailsSorted";
 import { StepDraftReplies } from "@/app/(app)/[emailAccountId]/onboarding/StepDraftReplies";
@@ -21,38 +22,36 @@ import { env } from "@/env";
 import { useCompleteOnboarding } from "@/app/(app)/[emailAccountId]/onboarding/useCompleteOnboarding";
 import { StepCompanySize } from "@/app/(app)/[emailAccountId]/onboarding/StepCompanySize";
 import { StepHowYouHeard } from "@/app/(app)/[emailAccountId]/onboarding/StepHowYouHeard";
-import { StepInviteTeam } from "@/app/(app)/[emailAccountId]/onboarding/StepInviteTeam";
-import { useOrganizationMembership } from "@/hooks/useOrganizationMembership";
 import { useRules } from "@/hooks/useRules";
 import {
   getOnboardingStepHref,
   getOnboardingStepIndex,
   getVisibleOnboardingStepKeys,
   isDraftRepliesDisabledByRuleState,
-  isOptionalOnboardingStep,
   STEP_KEYS,
   type StepKey,
 } from "@/app/(app)/[emailAccountId]/onboarding/onboardingFlow";
 import { EmailStatsPreloader } from "@/components/EmailStatsPreloader";
+import { StepIntent } from "@/app/(app)/[emailAccountId]/onboarding/StepIntent";
+import { StepMailApp } from "@/app/(app)/[emailAccountId]/onboarding/StepMailApp";
+import type { SignupIntent } from "@/generated/prisma/enums";
 
 interface OnboardingContentProps {
+  signupIntent: SignupIntent | null;
   step?: string;
 }
 
-export function OnboardingContent({ step }: OnboardingContentProps) {
+export function OnboardingContent({
+  step,
+  signupIntent,
+}: OnboardingContentProps) {
   const { emailAccountId, provider, isLoading } = useAccount();
-  const { data: membership, isLoading: isMembershipLoading } =
-    useOrganizationMembership();
   const { data: rules, isLoading: isRulesLoading } = useRules(emailAccountId);
 
   useSignUpEvent();
 
-  const canInviteTeam = Boolean(
-    (membership?.isOwner && membership?.organizationId) ||
-      (!membership?.organizationId && !membership?.hasPendingInvitationToOrg),
-  );
-
   const stepMap: Record<string, (() => React.ReactNode) | undefined> = {
+    [STEP_KEYS.WELCOME]: () => <StepWelcome onNext={onNext} />,
     [STEP_KEYS.CHAT]: () => <StepChat onNext={onNext} />,
     [STEP_KEYS.EMAILS_SORTED]: () => <StepEmailsSorted onNext={onNext} />,
     [STEP_KEYS.DRAFT_REPLIES]: () => <StepDraftReplies onNext={onNext} />,
@@ -66,6 +65,8 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
     ),
     [STEP_KEYS.COMPANY_SIZE]: () => <StepCompanySize onNext={onNext} />,
     [STEP_KEYS.HOW_YOU_HEARD]: () => <StepHowYouHeard onNext={onNext} />,
+    [STEP_KEYS.INTENT]: () => <StepIntent onIntentSaved={onIntentSaved} />,
+    [STEP_KEYS.EMAIL_APP]: () => <StepMailApp onNext={onNext} />,
     [STEP_KEYS.LABELS]: () => (
       <StepLabels
         provider={provider}
@@ -83,27 +84,20 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
     [STEP_KEYS.CUSTOM_RULES]: () => (
       <StepCustomRules provider={provider} onNext={onNext} />
     ),
-    [STEP_KEYS.INVITE_TEAM]: canInviteTeam
-      ? () => (
-          <StepInviteTeam
-            emailAccountId={emailAccountId}
-            organizationId={membership?.organizationId ?? undefined}
-            userName={membership?.userName}
-            onNext={onNext}
-            onSkip={onSkipInviteTeam}
-          />
-        )
-      : undefined,
     [STEP_KEYS.INBOX_PROCESSED]: () => <StepInboxProcessed onNext={onNext} />,
   };
 
-  const visibleStepKeys = getVisibleOnboardingStepKeys({
-    canInviteTeam,
-    autoDraftDisabled:
-      Boolean(env.NEXT_PUBLIC_AUTO_DRAFT_DISABLED) ||
-      isDraftRepliesDisabledByRuleState(rules),
-    isSelfHosted: Boolean(env.NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS),
-  }).filter((key) => isDefined(stepMap[key]));
+  const getVisibleStepKeys = (intent: SignupIntent | null) =>
+    getVisibleOnboardingStepKeys({
+      autoDraftDisabled:
+        Boolean(env.NEXT_PUBLIC_AUTO_DRAFT_DISABLED) ||
+        isDraftRepliesDisabledByRuleState(rules),
+      emailAppEnabled: env.NEXT_PUBLIC_EMAIL_SEND_ENABLED,
+      isSelfHosted: Boolean(env.NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS),
+      mailAppEnabled: env.NEXT_PUBLIC_MAIL_APP_ENABLED,
+      signupIntent: intent,
+    }).filter((key) => isDefined(stepMap[key]));
+  const visibleStepKeys = getVisibleStepKeys(signupIntent);
   const steps = visibleStepKeys.map((key) => stepMap[key]).filter(isDefined);
 
   const { data, mutate } = usePersona();
@@ -116,7 +110,8 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
   const router = useRouter();
   const analytics = useOnboardingAnalytics("onboarding");
   const hasTrackedStart = useRef(false);
-  const { completeAndRedirect, destination } = useCompleteOnboarding();
+  const { completeAndRedirect, destination } =
+    useCompleteOnboarding(signupIntent);
 
   const getOnboardingStepPath = useCallback(
     (stepKey: string) =>
@@ -126,7 +121,7 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
 
   useEffect(() => {
     // Wait for step inputs before firing — totalSteps can be wrong while loading.
-    if (isMembershipLoading || isRulesLoading || !currentStepKey) return;
+    if (isRulesLoading || !currentStepKey) return;
 
     if (clampedStep === 1 && !hasTrackedStart.current) {
       hasTrackedStart.current = true;
@@ -141,16 +136,8 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
       step: clampedStep,
       stepKey: currentStepKey,
       totalSteps,
-      isOptional: isOptionalOnboardingStep(currentStepKey),
     });
-  }, [
-    analytics,
-    clampedStep,
-    currentStepKey,
-    isMembershipLoading,
-    isRulesLoading,
-    totalSteps,
-  ]);
+  }, [analytics, clampedStep, currentStepKey, isRulesLoading, totalSteps]);
 
   const onNext = useCallback(async () => {
     if (!currentStepKey) return;
@@ -161,7 +148,6 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
       totalSteps,
       nextStep: clampedStep < steps.length ? clampedStep + 1 : undefined,
       nextStepKey,
-      isOptional: isOptionalOnboardingStep(currentStepKey),
     });
 
     if (clampedStep < steps.length) {
@@ -190,52 +176,47 @@ export function OnboardingContent({ step }: OnboardingContentProps) {
     getOnboardingStepPath,
   ]);
 
-  const onSkipInviteTeam = useCallback(() => {
-    if (!currentStepKey) return;
+  // The chosen intent decides which branch follows, so the next step is
+  // resolved against the new intent rather than the one this render used.
+  const onIntentSaved = (intent: SignupIntent) => {
+    const stepKeys = getVisibleStepKeys(intent);
+    const intentStepIndex = stepKeys.indexOf(STEP_KEYS.INTENT);
+    const nextKey = stepKeys[intentStepIndex + 1];
 
-    analytics.onSkip({
-      step: clampedStep,
-      stepKey: currentStepKey,
-      totalSteps,
-      nextStep: clampedStep < steps.length ? clampedStep + 1 : undefined,
-      nextStepKey,
-      isOptional: true,
+    analytics.onNext({
+      step: intentStepIndex + 1,
+      stepKey: STEP_KEYS.INTENT,
+      totalSteps: stepKeys.length,
+      nextStep: intentStepIndex + 2,
+      nextStepKey: nextKey,
     });
 
-    // Navigate directly — do not call onNext() which would also fire completion analytics.
-    if (!nextStepKey) return;
+    if (nextKey) router.push(getOnboardingStepPath(nextKey));
+    else completeAndRedirect(intent);
+  };
 
-    router.push(getOnboardingStepPath(nextStepKey));
-  }, [
-    analytics,
-    router,
-    clampedStep,
-    currentStepKey,
-    totalSteps,
-    nextStepKey,
-    steps.length,
-    getOnboardingStepPath,
-  ]);
-
-  // Trigger persona analysis on mount (first step only)
   useEffect(() => {
-    if (clampedStep === 1 && !data?.personaAnalysis) {
-      // Run persona analysis in the background
-      analyzePersonaAction(emailAccountId)
-        .then(() => {
-          mutate();
-        })
-        .catch((error) => {
-          // Fail silently - persona analysis is optional enhancement
-          console.error("Failed to analyze persona:", error);
-        });
-    }
+    if (clampedStep !== 1 || data?.personaAnalysis) return;
+
+    let disposed = false;
+    analyzePersonaAction(emailAccountId)
+      .then(() => {
+        // Navigation can dispose the account's SWR cache before analysis finishes.
+        if (!disposed) return mutate();
+      })
+      .catch((error) => {
+        console.error("Failed to analyze persona:", error);
+      });
+
+    return () => {
+      disposed = true;
+    };
   }, [clampedStep, emailAccountId, data?.personaAnalysis, mutate]);
 
   const renderStep = steps[currentStepIndex] || steps[0];
 
   // Wait for the inputs that determine which steps are visible before rendering.
-  if ((isLoading && !provider) || isMembershipLoading || isRulesLoading) {
+  if ((isLoading && !provider) || isRulesLoading) {
     return null;
   }
 

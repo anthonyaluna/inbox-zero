@@ -2,16 +2,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { asSchema } from "ai";
 import type { ParsedMessage } from "@/utils/types";
 import prisma from "@/utils/__mocks__/prisma";
-import { createTestLogger } from "@/__tests__/helpers";
+import { createTestLogger, getMockMessage } from "@/__tests__/helpers";
 import { createEmailProvider } from "@/utils/email/provider";
 import { SafeError } from "@/utils/error";
+import { addChatActionTotals } from "@/utils/ai/assistant/chat-action-totals";
 import {
   forwardEmailTool,
   getAccountOverviewTool,
   getSenderCategorizationStatusTool,
-  getSenderCategoryOverviewTool,
   manageInboxTool,
-  manageSenderCategoryTool,
   replyEmailTool,
   searchInboxTool,
   sendEmailTool,
@@ -19,6 +18,8 @@ import {
 } from "./chat-inbox-tools";
 
 vi.mock("@/utils/prisma");
+vi.mock("@/utils/ai/assistant/chat-action-totals");
+vi.mock("@/utils/mailbox-push");
 vi.mock("@/utils/email/provider");
 vi.mock("@/utils/posthog", () => ({
   posthogCaptureEvent: vi.fn().mockResolvedValue(undefined),
@@ -104,6 +105,7 @@ describe("chat inbox tools", () => {
       actionType: "send_email",
       requiresConfirmation: true,
       confirmationState: "pending",
+      emailAccountId: "email-account-1",
       pendingAction: {
         to: "recipient@example.com",
         subject: "Hello",
@@ -121,16 +123,13 @@ describe("chat inbox tools", () => {
       logger,
     });
 
-    const result = await (toolInstance.execute as any)({
+    const result = await asSchema(toolInstance.inputSchema).validate!({
       to: "Jack Cohen",
       subject: "Hello",
       messageHtml: "<p>Hi there</p>",
     });
 
-    expect(result).toEqual({
-      error: "Invalid sendEmail input: to must include valid email address(es)",
-    });
-    expect(createEmailProvider).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
   });
 
   it("prepares threaded reply flow without sending immediately", async () => {
@@ -182,6 +181,7 @@ describe("chat inbox tools", () => {
       actionType: "reply_email",
       requiresConfirmation: true,
       confirmationState: "pending",
+      emailAccountId: "email-account-1",
       pendingAction: {
         messageId: "message-1",
         content: "Thanks for the update.",
@@ -243,6 +243,7 @@ describe("chat inbox tools", () => {
       actionType: "forward_email",
       requiresConfirmation: true,
       confirmationState: "pending",
+      emailAccountId: "email-account-1",
       pendingAction: {
         messageId: "message-1",
         to: "recipient@example.com",
@@ -263,17 +264,13 @@ describe("chat inbox tools", () => {
       logger,
     });
 
-    const result = await (toolInstance.execute as any)({
+    const result = await asSchema(toolInstance.inputSchema).validate!({
       messageId: "message-1",
       to: "Jack Cohen",
       content: "Forwarding this along.",
     });
 
-    expect(result).toEqual({
-      error:
-        "Invalid forwardEmail input: to must include valid email address(es)",
-    });
-    expect(createEmailProvider).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
   });
 
   it("resolves a label name before archiving threads", async () => {
@@ -323,6 +320,60 @@ describe("chat inbox tools", () => {
       successCount: 2,
       requestedCount: 2,
     });
+  });
+
+  it("reports the chat's running totals alongside this call's counts", async () => {
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      markReadThread: vi.fn().mockResolvedValue(undefined),
+    } as any);
+    vi.mocked(addChatActionTotals).mockResolvedValue({
+      threads_archived: 1595,
+      threads_marked_unread: 2,
+    });
+
+    const result = await (
+      manageInboxTool({
+        email: TEST_EMAIL,
+        emailAccountId: "email-account-1",
+        provider: "google",
+        logger,
+        chatId: "chat-1",
+      }).execute as any
+    )({
+      action: "mark_read_threads",
+      read: false,
+      threadIds: ["thread-1", "thread-2"],
+    });
+
+    expect(addChatActionTotals).toHaveBeenCalledWith({
+      chatId: "chat-1",
+      counts: { threads_marked_unread: 2 },
+    });
+    expect(result).toMatchObject({
+      success: true,
+      successCount: 2,
+      totalsInThisChat: { threads_archived: 1595, threads_marked_unread: 2 },
+    });
+  });
+
+  it("still reports a completed action when the chat totals cannot be saved", async () => {
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      archiveThreadWithLabel: vi.fn().mockResolvedValue(undefined),
+    } as any);
+    vi.mocked(addChatActionTotals).mockRejectedValue(new Error("db down"));
+
+    const result = await (
+      manageInboxTool({
+        email: TEST_EMAIL,
+        emailAccountId: "email-account-1",
+        provider: "google",
+        logger,
+        chatId: "chat-1",
+      }).execute as any
+    )({ action: "archive_threads", threadIds: ["thread-1"] });
+
+    expect(result).toMatchObject({ success: true, successCount: 1 });
+    expect(result).not.toHaveProperty("totalsInThisChat");
   });
 
   it("requires action-specific Gmail manageInbox fields", async () => {
@@ -884,6 +935,72 @@ describe("chat inbox tools", () => {
       failedThreadIds: ["thread-1"],
     });
   });
+
+  it("retries a thread action with the thread ID when given a message ID", async () => {
+    const markReadThread = vi.fn(async (threadId: string) => {
+      if (threadId !== "thread-1") {
+        throw new Error("Requested entity was not found.");
+      }
+    });
+    const getMessage = vi
+      .fn()
+      .mockResolvedValue({ id: "message-2", threadId: "thread-1" });
+
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      markReadThread,
+      getMessage,
+    } as any);
+
+    const result = await (
+      manageInboxTool({
+        email: TEST_EMAIL,
+        emailAccountId: "email-account-1",
+        provider: "google",
+        logger,
+      }).execute as any
+    )({
+      action: "mark_read_threads",
+      read: true,
+      threadIds: ["message-2"],
+    });
+
+    expect(getMessage).toHaveBeenCalledWith("message-2");
+    expect(markReadThread).toHaveBeenLastCalledWith("thread-1", true);
+    expect(result).toMatchObject({ success: true, successCount: 1 });
+  });
+
+  it("reports a missing thread as failed when the ID is not a message either", async () => {
+    const markReadThread = vi
+      .fn()
+      .mockRejectedValue(new Error("Requested entity was not found."));
+    const getMessage = vi
+      .fn()
+      .mockRejectedValue(new Error("Requested entity was not found."));
+
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      markReadThread,
+      getMessage,
+    } as any);
+
+    const result = await (
+      manageInboxTool({
+        email: TEST_EMAIL,
+        emailAccountId: "email-account-1",
+        provider: "google",
+        logger,
+      }).execute as any
+    )({
+      action: "mark_read_threads",
+      read: true,
+      threadIds: ["missing-1"],
+    });
+
+    expect(markReadThread).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      success: false,
+      failedThreadIds: ["missing-1"],
+    });
+  });
 });
 
 function serializeToolContract(toolInstance: {
@@ -939,6 +1056,148 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    [
+      { folderName: "Marketing" },
+      { folderId: "marketing-folder", labelId: undefined },
+      7,
+    ],
+    [
+      { categoryName: "Marketing" },
+      { folderId: undefined, labelId: "Marketing" },
+      37,
+    ],
+    [
+      { folderName: "Marketing", categoryName: "Marketing" },
+      { folderId: "marketing-folder", labelId: "Marketing" },
+      3,
+    ],
+  ])("searchInbox exposes an exact Outlook scope count for %j instead of a page count", async (scope, expectedScope, count) => {
+    const countMessages = vi.fn().mockResolvedValue(count);
+    const searchMessages = vi.fn().mockResolvedValue({
+      messages: [getMockMessage({ id: "message-1" })],
+      nextPageToken: "NEXT_PAGE",
+    });
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      countMessages,
+      searchMessages,
+      getLabels: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "marketing-category", name: "Marketing", type: "user" },
+        ]),
+      getFolders: vi.fn().mockResolvedValue([
+        {
+          id: "marketing-folder",
+          displayName: "Marketing",
+          childFolders: [],
+        },
+      ]),
+    } as any);
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+    const result = await (toolInstance.execute as any)({
+      query: "",
+      limit: 20,
+      ...scope,
+    });
+
+    expect(result).toMatchObject({
+      exactCount: count,
+      totalReturned: 1,
+      hasMore: true,
+    });
+    expect(countMessages).toHaveBeenCalledExactlyOnceWith(expectedScope);
+    expect(searchMessages.mock.calls[0][0].folderId).toBe(
+      expectedScope.folderId,
+    );
+    expect(searchMessages.mock.calls[0][0].labelName).toBe(
+      expectedScope.labelId,
+    );
+  });
+
+  it("searchInbox returns exact zero for an empty Outlook folder", async () => {
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      countMessages: vi.fn().mockResolvedValue(0),
+      searchMessages: vi.fn().mockResolvedValue({ messages: [] }),
+      getLabels: vi.fn().mockResolvedValue([]),
+      getFolders: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "empty-folder", displayName: "Empty", childFolders: [] },
+        ]),
+    } as any);
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+    const result = await (toolInstance.execute as any)({
+      query: "",
+      limit: 20,
+      folderName: "Empty",
+    });
+
+    expect(result).toMatchObject({ exactCount: 0, totalReturned: 0 });
+  });
+
+  it("searchInbox preserves search results and discloses an unavailable exact count", async () => {
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      countMessages: vi.fn().mockRejectedValue(new Error("Count unavailable")),
+      searchMessages: vi
+        .fn()
+        .mockResolvedValue({ messages: [getMockMessage({ id: "message-1" })] }),
+      getLabels: vi.fn().mockResolvedValue([]),
+    } as any);
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+    const result = await (toolInstance.execute as any)({
+      query: "",
+      limit: 20,
+      categoryName: "Marketing",
+    });
+
+    expect(result).toMatchObject({
+      totalReturned: 1,
+      countError: "Exact message count unavailable",
+    });
+    expect(result).not.toHaveProperty("exactCount");
+  });
+
+  it.each([
+    { query: "invoice", categoryName: "Marketing" },
+    { query: "", categoryName: "Marketing", readState: "unread" },
+    { query: "", categoryName: "Marketing", fromEmail: "sender@example.com" },
+    { query: "", categoryName: "Marketing", pageToken: "NEXT_PAGE" },
+    { query: "invoice" },
+  ])("searchInbox does not add scope-only counts to filtered or paginated searches: %j", async (input) => {
+    const countMessages = vi.fn();
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      countMessages,
+      searchMessages: vi.fn().mockResolvedValue({ messages: [] }),
+      getLabels: vi.fn().mockResolvedValue([]),
+    } as any);
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+    const result = await (toolInstance.execute as any)({ limit: 20, ...input });
+
+    expect(result).not.toHaveProperty("exactCount");
+    expect(countMessages).not.toHaveBeenCalled();
+  });
+
   it("searchInbox result signals when more pages remain (hasMore)", async () => {
     (createEmailProvider as any).mockResolvedValue({
       searchMessages: vi.fn().mockResolvedValue({
@@ -979,8 +1238,86 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
       limit: 20,
     });
 
-    expect(result.nextPageToken).toBe("PAGE_TOKEN_2");
+    expect(result.nextPageToken).toEqual(expect.any(String));
     expect(result.hasMore).toBe(true);
+  });
+
+  it.each([
+    {
+      provider: "microsoft",
+      firstInput: {
+        query: "invoice",
+        fromEmail: "billing@example.com",
+        readState: "unread",
+        folderName: "Receipts",
+      },
+      expectedSearch: {
+        query: "invoice",
+        fromEmail: "billing@example.com",
+        readState: "unread",
+        labelName: undefined,
+        folderId: "receipts-folder",
+      },
+    },
+    {
+      provider: "google",
+      firstInput: { query: "from:billing@example.com is:unread" },
+      expectedSearch: { query: "from:billing@example.com is:unread" },
+    },
+  ])("searchInbox continues the same $provider search when the next call only passes the page token", async ({
+    provider,
+    firstInput,
+    expectedSearch,
+  }) => {
+    const searchMessages = vi.fn().mockImplementation(async (options) =>
+      options.pageToken
+        ? { messages: [getMockMessage({ id: "m2", threadId: "t2" })] }
+        : {
+            messages: [getMockMessage({ id: "m1", threadId: "t1" })],
+            nextPageToken: "PROVIDER_PAGE_2",
+          },
+    );
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      searchMessages,
+      getFolders: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "receipts-folder", displayName: "Receipts", childFolders: [] },
+        ]),
+      getLabels: vi.fn().mockResolvedValue([]),
+      countMessages: vi.fn(),
+    } as any);
+    const search = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider,
+      logger,
+    });
+    const schema = search.inputSchema as any;
+
+    const firstPage: any = await (search.execute as any)(
+      schema.parse(firstInput),
+    );
+    expect(firstPage.hasMore).toBe(true);
+
+    const nextPageInput = schema.safeParse({
+      pageToken: firstPage.nextPageToken,
+      limit: 20,
+    });
+    expect(nextPageInput.success).toBe(true);
+
+    const secondPage: any = await (search.execute as any)(nextPageInput.data);
+
+    expect(secondPage.error).toBeUndefined();
+    expect(secondPage.messages.map((m: any) => m.threadId)).toEqual(["t2"]);
+    expect(secondPage.hasMore).toBe(false);
+    expect(searchMessages).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ...expectedSearch,
+        maxResults: 20,
+        pageToken: "PROVIDER_PAGE_2",
+      }),
+    );
   });
 
   it("searchInbox uses the capped default page size when limit is omitted", async () => {
@@ -1099,10 +1436,263 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     expect(result.hasMore).toBe(false);
   });
 
-  it("searchInbox retries Microsoft fielded sender searches with a plain-text fallback", async () => {
+  it.each([
+    ["google", "availableLabelNames"],
+    ["microsoft", "availableCategoryNames"],
+  ])("searchInbox lists the user's %s labels when nothing matches", async (provider, key) => {
+    (createEmailProvider as any).mockResolvedValue({
+      searchMessages: vi.fn().mockResolvedValue({
+        messages: [],
+        nextPageToken: undefined,
+      }),
+      getLabels: vi.fn().mockResolvedValue([
+        { id: "INBOX", name: "INBOX" },
+        { id: "CATEGORY_PROMOTIONS", name: "CATEGORY_PROMOTIONS" },
+        { id: "Label_1", name: "Newsletter" },
+      ]),
+    });
+
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider,
+      logger,
+    });
+
+    const result: any = await (toolInstance.execute as any)({
+      query: "newsletter",
+      limit: 20,
+    });
+
+    expect(result[key]).toEqual(["Newsletter"]);
+  });
+
+  it("searchInbox omits available labels unless a first page matched nothing", async () => {
     const searchMessages = vi
       .fn()
-      .mockRejectedValueOnce(new Error("Search syntax failed"))
+      .mockResolvedValueOnce({
+        messages: [getMockMessage({ id: "message-1" })],
+        nextPageToken: undefined,
+      })
+      .mockResolvedValueOnce({ messages: [], nextPageToken: "NEXT_PAGE" })
+      .mockResolvedValueOnce({ messages: [], nextPageToken: undefined });
+    (createEmailProvider as any).mockResolvedValue({
+      searchMessages,
+      getLabels: vi
+        .fn()
+        .mockResolvedValue([{ id: "Label_1", name: "Newsletter" }]),
+    });
+
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "google",
+      logger,
+    });
+    const execute = toolInstance.execute as any;
+
+    const withMatches = await execute({ query: "newsletter", limit: 20 });
+    const emptyPageWithMore = await execute({ query: "newsletter", limit: 20 });
+    const emptyLastPage = await execute({
+      pageToken: emptyPageWithMore.nextPageToken,
+    });
+
+    expect(emptyLastPage.totalReturned).toBe(0);
+    expect(withMatches).not.toHaveProperty("availableLabelNames");
+    expect(emptyPageWithMore).not.toHaveProperty("availableLabelNames");
+    expect(emptyLastPage).not.toHaveProperty("availableLabelNames");
+  });
+
+  it("searchInbox omits available labels when labels fail to load", async () => {
+    (createEmailProvider as any).mockResolvedValue({
+      searchMessages: vi.fn().mockResolvedValue({
+        messages: [],
+        nextPageToken: undefined,
+      }),
+      getLabels: vi.fn().mockRejectedValue(new Error("labels unavailable")),
+    });
+
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "google",
+      logger,
+    });
+
+    const result = await (toolInstance.execute as any)({
+      query: "newsletter",
+      limit: 20,
+    });
+
+    expect(result.totalReturned).toBe(0);
+    expect(result).not.toHaveProperty("availableLabelNames");
+  });
+
+  it("searchInbox uses exact Outlook sender filtering for fielded sender queries", async () => {
+    const searchMessages = vi.fn().mockResolvedValue({
+      messages: [
+        {
+          id: "m1",
+          threadId: "t1",
+          snippet: "Can you take a look?",
+          historyId: "",
+          inline: [],
+          headers: {
+            from: "sender@example.com",
+            to: TEST_EMAIL,
+            subject: "Review request",
+            date: "2026-01-01T00:00:00.000Z",
+          },
+          subject: "Review request",
+          textPlain: "",
+          textHtml: "",
+          labelIds: [],
+          internalDate: "0",
+        },
+      ],
+      nextPageToken: undefined,
+    });
+
+    (createEmailProvider as any).mockResolvedValue({
+      searchMessages,
+      getLabels: vi.fn().mockResolvedValue([]),
+    });
+
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+
+    const result: any = await (toolInstance.execute as any)({
+      query: "from:sender@example.com",
+      limit: 20,
+    });
+
+    expect(searchMessages).toHaveBeenCalledWith({
+      query: "",
+      fromEmail: "sender@example.com",
+      maxResults: 20,
+      pageToken: undefined,
+      readState: undefined,
+      labelName: undefined,
+    });
+    expect(result.messages).toHaveLength(1);
+    expect(result.queryUsed).toBe("from:sender@example.com");
+  });
+
+  it("searchInbox uses exact Outlook sender filtering for quoted sender queries", async () => {
+    const searchMessages = vi.fn().mockResolvedValue({
+      messages: [
+        {
+          id: "m1",
+          threadId: "t1",
+          snippet: "Can you take a look?",
+          historyId: "",
+          inline: [],
+          headers: {
+            from: "Sender <sender@example.com>",
+            to: TEST_EMAIL,
+            subject: "Review request",
+            date: "2026-01-01T00:00:00.000Z",
+          },
+          subject: "Review request",
+          textPlain: "",
+          textHtml: "",
+          labelIds: [],
+          internalDate: "0",
+        },
+      ],
+      nextPageToken: "PAGE_TOKEN_2",
+    });
+
+    (createEmailProvider as any).mockResolvedValue({
+      searchMessages,
+      getLabels: vi.fn().mockResolvedValue([]),
+    });
+
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+
+    const result: any = await (toolInstance.execute as any)({
+      query: 'from:"sender@example.com"',
+      limit: 20,
+    });
+
+    expect(searchMessages).toHaveBeenCalledWith({
+      query: "",
+      fromEmail: "sender@example.com",
+      maxResults: 20,
+      pageToken: undefined,
+      readState: undefined,
+      labelName: undefined,
+    });
+    expect(result.queryUsed).toBe("from:sender@example.com");
+    expect(result.nextPageToken).toEqual(expect.any(String));
+    expect(result.hasMore).toBe(true);
+  });
+
+  it("rejects conflicting exact Outlook sender filters without searching", async () => {
+    const searchMessages = vi.fn();
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      searchMessages,
+      getLabels: vi.fn().mockResolvedValue([]),
+    } as any);
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+
+    const result: any = await (toolInstance.execute as any)({
+      query: "from:first@example.com",
+      fromEmail: "second@example.com",
+    });
+
+    expect(searchMessages).not.toHaveBeenCalled();
+    expect(result.error).toBe("Failed to search inbox");
+    expect(result.microsoftSearchFeedback.attempts[0].message).toBe(
+      "Sender filters conflict. Use one exact sender address.",
+    );
+  });
+
+  it.each([
+    "google",
+    "microsoft",
+  ])("searchInbox rejects a bare %s provider page token instead of continuing without the original filters", async (provider) => {
+    const searchMessages = vi.fn();
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      searchMessages,
+      getLabels: vi.fn().mockResolvedValue([]),
+    } as any);
+    const search = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider,
+      logger,
+    });
+
+    const result: any = await (search.execute as any)(
+      (search.inputSchema as any).parse({ pageToken: "PAGE_TOKEN_2" }),
+    );
+
+    expect(searchMessages).not.toHaveBeenCalled();
+    expect(result.error).toBe("Failed to search inbox");
+  });
+
+  it("searchInbox preserves structured Outlook sender filters when skipping empty pages", async () => {
+    const searchMessages = vi
+      .fn()
+      .mockResolvedValueOnce({
+        messages: [],
+        nextPageToken: "PAGE_TOKEN_2",
+      })
       .mockResolvedValueOnce({
         messages: [
           {
@@ -1114,7 +1704,7 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
             historyId: "",
             inline: [],
             headers: {
-              from: "sender@example.com",
+              from: "Sender <sender@example.com>",
               to: TEST_EMAIL,
               subject: "Review request",
               date: "2026-01-01T00:00:00.000Z",
@@ -1147,24 +1737,127 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     });
 
     expect(searchMessages).toHaveBeenNthCalledWith(1, {
-      query: "from:sender@example.com",
+      query: "",
+      fromEmail: "sender@example.com",
       maxResults: 20,
       pageToken: undefined,
       readState: undefined,
       labelName: undefined,
     });
     expect(searchMessages).toHaveBeenNthCalledWith(2, {
-      query: '"sender@example.com"',
+      query: "",
+      fromEmail: "sender@example.com",
       maxResults: 20,
-      pageToken: undefined,
+      pageToken: "PAGE_TOKEN_2",
       readState: undefined,
       labelName: undefined,
     });
     expect(result.messages).toHaveLength(1);
-    expect(result.queryUsed).toBe('"sender@example.com"');
+    expect(result.queryUsed).toBe("from:sender@example.com");
     expect(result.messages[0].externalUrl).toBe(
       "https://outlook.office.com/mail/deeplink/read/m1?ispopout=0",
     );
+  });
+
+  it("searchInbox resolves a folder independently of a same-named category across all pages", async () => {
+    const messages = Array.from({ length: 24 }, (_, index) =>
+      getMockMessage({
+        id: `folder-message-${index + 1}`,
+        threadId: `folder-thread-${index + 1}`,
+        from: "digest@example.com",
+        labelIds: ["UNREAD"],
+      }),
+    );
+    const searchMessages = vi.fn().mockImplementation(async (options) => {
+      if (options.folderId !== "newsletter-folder" || options.labelName) {
+        return { messages: [], nextPageToken: undefined };
+      }
+      if (!options.pageToken) {
+        return {
+          messages: messages.slice(0, 11),
+          nextPageToken: "PAGE_TOKEN_2",
+        };
+      }
+      if (options.pageToken === "PAGE_TOKEN_2") {
+        return { messages: [], nextPageToken: "PAGE_TOKEN_3" };
+      }
+      return { messages: messages.slice(11), nextPageToken: undefined };
+    });
+    const markReadThread = vi.fn().mockImplementation(async (threadId) => {
+      if (threadId === "folder-thread-24")
+        throw new Error("Mock write failure");
+    });
+    const getFolders = vi.fn().mockResolvedValue([
+      {
+        id: "newsletter-folder",
+        displayName: "Newsletter",
+        childFolders: [],
+      },
+    ]);
+    vi.mocked(createEmailProvider).mockResolvedValue({
+      searchMessages,
+      getFolders,
+      getLabels: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "newsletter-category", name: "Newsletter", type: "user" },
+        ]),
+      markReadThread,
+    } as any);
+    const options = {
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    };
+    const search = searchInboxTool(options);
+    const schema = search.inputSchema as any;
+    const parsedInput = schema.safeParse({ folderName: "Newsletter" });
+    expect(parsedInput.success).toBe(true);
+
+    const threadIds = new Set<string>();
+    let pageToken: string | undefined;
+    let pages = 0;
+    do {
+      const result: any = await (search.execute as any)({
+        query: "",
+        folderName: "Newsletter",
+        readState: "unread",
+        limit: 20,
+        pageToken,
+      });
+      expect(result.error).toBeUndefined();
+      for (const message of result.messages) threadIds.add(message.threadId);
+      pageToken = result.nextPageToken;
+      pages += 1;
+      expect(pages).toBeLessThanOrEqual(3);
+      expect(result.hasMore).toBe(Boolean(pageToken));
+    } while (pageToken);
+
+    expect(threadIds.size).toBe(24);
+    expect(searchMessages).toHaveBeenCalledTimes(3);
+    expect(markReadThread).not.toHaveBeenCalled();
+    const result = await (manageInboxTool(options).execute as any)({
+      action: "mark_read_threads",
+      threadIds: [...threadIds],
+      read: true,
+    });
+    expect(markReadThread).toHaveBeenCalledTimes(24);
+    expect(result).toMatchObject({
+      success: false,
+      requestedCount: 24,
+      successCount: 23,
+      failedCount: 1,
+      failedThreadIds: ["folder-thread-24"],
+    });
+    expect(
+      searchMessages.mock.calls.every(
+        ([input]) =>
+          input.folderId === "newsletter-folder" &&
+          input.labelName === undefined &&
+          input.readState === "unread",
+      ),
+    ).toBe(true);
   });
 
   it("searchInbox passes structured Outlook category and read-state filters", async () => {
@@ -1221,7 +1914,60 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     expect(contractText).not.toMatch(/\blabels?\b/i);
   });
 
-  it("searchInbox normalizes simple Outlook scope queries before provider search", async () => {
+  it("keeps sender validation without exposing unsupported regex patterns", async () => {
+    const toolInstance = searchInboxTool({
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      provider: "microsoft",
+      logger,
+    });
+    const schema = toolInstance.inputSchema as any;
+    expect(schema.safeParse({ fromEmail: "sender@example.com" }).success).toBe(
+      true,
+    );
+    expect(schema.safeParse({ fromEmail: "invalid-address" }).success).toBe(
+      false,
+    );
+    const jsonSchema = await Promise.resolve(asSchema(schema).jsonSchema);
+    expect(JSON.stringify(jsonSchema.properties?.fromEmail)).not.toContain(
+      '"pattern"',
+    );
+  });
+
+  it("uses provider-specific sender search contracts", () => {
+    const toolOptions = {
+      email: TEST_EMAIL,
+      emailAccountId: "email-account-1",
+      logger,
+    };
+    const gmailTool = searchInboxTool({
+      ...toolOptions,
+      provider: "google",
+    });
+    const outlookTool = searchInboxTool({
+      ...toolOptions,
+      provider: "microsoft",
+    });
+    const gmailSchema = gmailTool.inputSchema as {
+      def?: { shape?: Record<string, unknown> };
+    };
+    const outlookSchema = outlookTool.inputSchema as {
+      def?: { shape?: Record<string, unknown> };
+    };
+
+    expect(Object.keys(gmailSchema.def?.shape ?? {})).not.toContain(
+      "fromEmail",
+    );
+    expect(Object.keys(outlookSchema.def?.shape ?? {})).toContain("fromEmail");
+    expect(serializeToolContract(gmailTool)).toContain(
+      "Use from:person@example.com for an exact sender search",
+    );
+    expect(serializeToolContract(outlookTool)).toContain(
+      "Exact sender email address",
+    );
+  });
+
+  it("searchInbox keeps bare Outlook text queries as text", async () => {
     const searchMessages = vi.fn().mockResolvedValue({
       messages: [],
       nextPageToken: undefined,
@@ -1245,11 +1991,11 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     });
 
     expect(searchMessages).toHaveBeenNthCalledWith(1, {
-      query: "",
+      query: "Operations folder",
       maxResults: 20,
       pageToken: undefined,
       readState: "unread",
-      labelName: "Operations",
+      labelName: undefined,
     });
   });
 
@@ -1278,11 +2024,11 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     });
 
     expect(searchMessages).toHaveBeenCalledWith({
-      query: "",
+      query: "newsletter",
       maxResults: 20,
       pageToken: undefined,
       readState: "unread",
-      labelName: "newsletter",
+      labelName: undefined,
     });
   });
 
@@ -1295,6 +2041,11 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     (createEmailProvider as any).mockResolvedValue({
       searchMessages,
       getLabels: vi.fn().mockResolvedValue([]),
+      getFolders: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "scoped-folder", displayName: "Operations", childFolders: [] },
+        ]),
     });
 
     const toolInstance = searchInboxTool({
@@ -1315,7 +2066,8 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
       maxResults: 20,
       pageToken: undefined,
       readState: "unread",
-      labelName: "Operations",
+      labelName: undefined,
+      folderId: "scoped-folder",
     });
   });
 
@@ -1384,7 +2136,7 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     expect(result.hasMore).toBe(false);
   });
 
-  it("searchInbox falls back to Outlook text search when a normalized scope is conclusively empty", async () => {
+  it("searchInbox preserves an empty Outlook folder scope", async () => {
     const searchMessages = vi
       .fn()
       .mockResolvedValueOnce({
@@ -1399,6 +2151,11 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     (createEmailProvider as any).mockResolvedValue({
       searchMessages,
       getLabels: vi.fn().mockResolvedValue([]),
+      getFolders: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "scoped-folder", displayName: "invoice", childFolders: [] },
+        ]),
     });
 
     const toolInstance = searchInboxTool({
@@ -1409,7 +2166,7 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     });
 
     const result: any = await (toolInstance.execute as any)({
-      query: "invoice",
+      query: 'folder:"invoice"',
       limit: 20,
     });
 
@@ -1418,17 +2175,14 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
       maxResults: 20,
       pageToken: undefined,
       readState: undefined,
-      labelName: "invoice",
+      labelName: undefined,
+      folderId: "scoped-folder",
     });
-    expect(searchMessages).toHaveBeenNthCalledWith(2, {
-      query: "invoice",
-      maxResults: 20,
-      readState: undefined,
-    });
-    expect(result.queryUsed).toBe("invoice");
+    expect(searchMessages).toHaveBeenCalledTimes(1);
+    expect(result.queryUsed).toBe("");
   });
 
-  it("searchInbox falls back to Outlook text search after empty structured pages end", async () => {
+  it("searchInbox preserves Outlook scope after empty structured pages end", async () => {
     const searchMessages = vi
       .fn()
       .mockResolvedValueOnce({
@@ -1447,6 +2201,11 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     (createEmailProvider as any).mockResolvedValue({
       searchMessages,
       getLabels: vi.fn().mockResolvedValue([]),
+      getFolders: vi
+        .fn()
+        .mockResolvedValue([
+          { id: "scoped-folder", displayName: "invoice", childFolders: [] },
+        ]),
     });
 
     const toolInstance = searchInboxTool({
@@ -1457,7 +2216,7 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     });
 
     const result: any = await (toolInstance.execute as any)({
-      query: "invoice",
+      query: 'folder:"invoice"',
       limit: 20,
     });
 
@@ -1466,21 +2225,19 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
       maxResults: 20,
       pageToken: undefined,
       readState: undefined,
-      labelName: "invoice",
+      labelName: undefined,
+      folderId: "scoped-folder",
     });
     expect(searchMessages).toHaveBeenNthCalledWith(2, {
       query: "",
       maxResults: 20,
       pageToken: "PAGE_TOKEN_2",
       readState: undefined,
-      labelName: "invoice",
+      labelName: undefined,
+      folderId: "scoped-folder",
     });
-    expect(searchMessages).toHaveBeenNthCalledWith(3, {
-      query: "invoice",
-      maxResults: 20,
-      readState: undefined,
-    });
-    expect(result.queryUsed).toBe("invoice");
+    expect(searchMessages).toHaveBeenCalledTimes(2);
+    expect(result.queryUsed).toBe("");
   });
 
   it("searchInbox does not pass structured Outlook filters to Google", async () => {
@@ -1503,6 +2260,7 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
 
     await (toolInstance.execute as any)({
       query: "newsletter",
+      fromEmail: "sender@example.com",
       labelName: "Newsletter",
       readState: "unread",
       limit: 20,
@@ -1536,45 +2294,22 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
     });
 
     const result: any = await (toolInstance.execute as any)({
-      query: "from:sender@example.com",
+      query: 'from:sender@example.com subject:"weekly report"',
       limit: 20,
     });
 
     expect(result).toMatchObject({
-      queryUsed: "from:sender@example.com",
       error: "Failed to search inbox",
       provider: "microsoft",
       microsoftSearchFeedback: {
         failureType: "query_failed",
-        summary:
-          "Outlook did not return results for the attempted search query. Retry with one simpler Outlook clause at a time.",
         fallbackAttempted: true,
-        likelyCause: "Retry with one simpler Outlook clause at a time.",
-        removedTerms: [],
-        retryQueries: [],
       },
     });
-    expect(result.microsoftSearchFeedback.attempts).toEqual([
-      {
-        query: "from:sender@example.com",
-        status: 400,
-        code: "BadRequest",
-        message: "Unsupported search clause",
-      },
-      {
-        query: '"sender@example.com"',
-        status: 400,
-        code: "BadRequest",
-        message: "Unsupported search clause",
-      },
-      {
-        query: "sender@example.com",
-        status: 400,
-        code: "BadRequest",
-        message: "Unsupported search clause",
-      },
-    ]);
-    expect(searchMessages).toHaveBeenCalledTimes(3);
+    expect(result.microsoftSearchFeedback.attempts.length).toBeGreaterThan(1);
+    expect(searchMessages).toHaveBeenCalledTimes(
+      result.microsoftSearchFeedback.attempts.length,
+    );
   });
 
   it("searchInbox suggests concrete simpler retries for complex Microsoft queries", async () => {
@@ -1642,7 +2377,10 @@ describe("chat inbox tools - bulk pagination guidance (INB-134)", () => {
       limit: 20,
     });
 
-    expect(result.microsoftSearchFeedback.retryQueries).toContain(
+    expect(searchMessages).toHaveBeenCalledWith(
+      expect.objectContaining({ query: String.raw`"Folder \\ Review"` }),
+    );
+    expect(result.microsoftSearchFeedback.retryQueries).not.toContain(
       String.raw`"Folder \\ Review"`,
     );
   });
@@ -1683,36 +2421,6 @@ describe("chat inbox tools - sender categories", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockValidateUserAndAiAccess.mockResolvedValue(undefined);
-  });
-
-  it("getSenderCategoryOverview returns the shared overview payload", async () => {
-    mockGetCategoryOverview.mockResolvedValue({
-      autoCategorizeSenders: true,
-      categorization: {
-        status: "completed",
-        totalItems: 4,
-        completedItems: 4,
-        remainingItems: 0,
-        message: "Sender categorization completed for 4 senders.",
-      },
-      categorizedSenderCount: 12,
-      uncategorizedSenderCount: 3,
-      categories: [],
-    });
-
-    const toolInstance = getSenderCategoryOverviewTool({
-      email: TEST_EMAIL,
-      emailAccountId: "email-account-1",
-      logger,
-    });
-
-    const result = await (toolInstance.execute as any)({});
-
-    expect(mockGetCategoryOverview).toHaveBeenCalledWith({
-      emailAccountId: "email-account-1",
-    });
-    expect(createEmailProvider).not.toHaveBeenCalled();
-    expect(result.categorizedSenderCount).toBe(12);
   });
 
   it("startSenderCategorization delegates to the shared start helper", async () => {
@@ -1758,9 +2466,9 @@ describe("chat inbox tools - sender categories", () => {
     expect(result.totalQueuedSenders).toBe(8);
   });
 
-  it("startSenderCategorization reports an AI access error before queuing work", async () => {
+  it("startSenderCategorization offers an upgrade instead of failing when the plan lacks AI access", async () => {
     mockValidateUserAndAiAccess.mockRejectedValue(
-      new SafeError("Please upgrade for AI access"),
+      new SafeError("Please upgrade for AI access", 403),
     );
 
     const toolInstance = startSenderCategorizationTool({
@@ -1772,8 +2480,30 @@ describe("chat inbox tools - sender categories", () => {
 
     const result = await (toolInstance.execute as any)({});
 
-    expect(result).toEqual({ error: "Please upgrade for AI access" });
+    expect(result).toEqual({
+      upgradeRequired: true,
+      message: expect.any(String),
+    });
+    expect(result).not.toHaveProperty("error");
     expect(createEmailProvider).not.toHaveBeenCalled();
+    expect(mockStartBulkCategorization).not.toHaveBeenCalled();
+  });
+
+  it("startSenderCategorization reports other access failures as errors", async () => {
+    mockValidateUserAndAiAccess.mockRejectedValue(
+      new SafeError("User not found"),
+    );
+
+    const result = await (
+      startSenderCategorizationTool({
+        email: TEST_EMAIL,
+        emailAccountId: "email-account-1",
+        provider: "google",
+        logger,
+      }).execute as any
+    )({});
+
+    expect(result).toEqual({ error: "User not found" });
     expect(mockStartBulkCategorization).not.toHaveBeenCalled();
   });
 
@@ -1864,41 +2594,5 @@ describe("chat inbox tools - sender categories", () => {
     });
 
     vi.useRealTimers();
-  });
-
-  it("manageSenderCategory delegates to the archive helper", async () => {
-    vi.mocked(createEmailProvider).mockResolvedValue({
-      provider: "google",
-    } as any);
-    mockArchiveCategory.mockResolvedValue({
-      success: true,
-      action: "archive_category",
-      category: { id: "cat-1", name: "Newsletters" },
-      sendersCount: 6,
-      senders: ["one@example.com"],
-      message: 'Archived mail from 6 senders in "Newsletters".',
-    });
-
-    const toolInstance = manageSenderCategoryTool({
-      email: TEST_EMAIL,
-      emailAccountId: "email-account-1",
-      provider: "google",
-      logger,
-    });
-
-    const result = await (toolInstance.execute as any)({
-      action: "archive_category",
-      categoryId: "cat-1",
-    });
-
-    expect(mockArchiveCategory).toHaveBeenCalledWith({
-      email: TEST_EMAIL,
-      emailAccountId: "email-account-1",
-      emailProvider: { provider: "google" },
-      logger,
-      categoryId: "cat-1",
-      categoryName: undefined,
-    });
-    expect(result.sendersCount).toBe(6);
   });
 });

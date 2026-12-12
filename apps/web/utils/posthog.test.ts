@@ -8,6 +8,7 @@ const mockEnv = vi.hoisted(() => ({
   POSTHOG_PROJECT_ID: "project-1",
   POSTHOG_FEEDBACK_SURVEY_ID: "survey-1" as string | undefined,
   POSTHOG_FEEDBACK_SURVEY_QUESTION_ID: "question-1" as string | undefined,
+  EMAIL_ENCRYPT_SALT: "test-encryption-salt",
   NODE_ENV: "test",
 }));
 
@@ -39,7 +40,10 @@ vi.mock("@/utils/prisma");
 import {
   FIRST_TIME_EVENTS,
   deletePosthogUser,
+  getCheckoutSessionIdHash,
   posthogCaptureEvent,
+  trackBillingCancellationInitiated,
+  trackBillingTrialConverted,
   trackFirstTimeEvent,
   trackProductFeedback,
   trackStripeCheckoutCreated,
@@ -299,6 +303,15 @@ describe("trackStripeCheckoutCreated", () => {
       { nx: true, ex: 172_800 },
     );
     expect(captureMock).toHaveBeenCalledTimes(1);
+    expect(captureMock).toHaveBeenCalledWith({
+      distinctId: "user@example.com",
+      event: "Stripe checkout created",
+      properties: {
+        checkoutSessionIdHash: getCheckoutSessionIdHash("cs_test"),
+        tier: "BASIC_MONTHLY",
+      },
+      sendFeatureFlags: undefined,
+    });
   });
 
   it("captures when Redis is unavailable", async () => {
@@ -342,5 +355,44 @@ describe("posthogCaptureEvent", () => {
     ).resolves.toBe(true);
 
     expect(catchSpy).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Stripe billing outcome events", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("captures the paid trial conversion event used by experiments", async () => {
+    await trackBillingTrialConverted("user@example.com", {
+      subscriptionId: "sub_test",
+    });
+
+    expect(captureMock).toHaveBeenCalledWith({
+      distinctId: "user@example.com",
+      event: "billing_trial_converted",
+      properties: {
+        subscriptionId: "sub_test",
+        $set: {
+          premium: true,
+          premiumTier: "subscription",
+          premiumStatus: "active",
+        },
+      },
+      sendFeatureFlags: undefined,
+    });
+  });
+
+  it("captures the scheduled cancellation event used by experiments", async () => {
+    await trackBillingCancellationInitiated("user@example.com", {
+      subscriptionId: "sub_test",
+    });
+
+    expect(captureMock).toHaveBeenCalledWith({
+      distinctId: "user@example.com",
+      event: "billing_cancellation_initiated",
+      properties: { subscriptionId: "sub_test" },
+      sendFeatureFlags: undefined,
+    });
   });
 });

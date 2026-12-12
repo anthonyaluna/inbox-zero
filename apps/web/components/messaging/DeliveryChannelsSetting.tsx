@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { HashIcon, MailIcon, MessageCircleIcon, SendIcon } from "lucide-react";
 import { useAction } from "next-safe-action/hooks";
 import { SlackNotificationTargetSelect } from "@/components/SlackNotificationTargetSelect";
@@ -10,6 +10,7 @@ import { toastError, toastSuccess } from "@/components/Toast";
 import { MutedText } from "@/components/Typography";
 import { Card, CardContent } from "@/components/ui/card";
 import { useMessagingChannels } from "@/hooks/useMessagingChannels";
+import { useSettingsDialog } from "@/hooks/useSettingsDialog";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import type { MessagingProvider } from "@/generated/prisma/enums";
 import { updateMessagingFeatureRouteAction } from "@/utils/actions/messaging-channels";
@@ -20,7 +21,6 @@ import {
   type MessagingChannelDestinations,
   type MessagingFeatureRoutePurpose,
 } from "@/utils/messaging/routes";
-import { prefixPath } from "@/utils/path";
 
 const PROVIDER_CONFIG: Record<
   MessagingProvider,
@@ -53,18 +53,21 @@ export function DeliveryChannelsSetting({
   title,
   description,
   purpose,
-  featureLabel,
+  slackDestinationHint,
+  directMessageHint,
   email,
   connectSlackCta,
 }: {
   title: string;
   description: string;
   purpose: MessagingFeatureRoutePurpose;
-  featureLabel: string;
+  slackDestinationHint: string;
+  directMessageHint: string;
   email?: EmailDeliveryProps;
   connectSlackCta: string;
 }) {
   const { emailAccountId } = useAccount();
+  const { openSettings } = useSettingsDialog();
   const {
     data: channelsData,
     isLoading: isLoadingChannels,
@@ -92,7 +95,9 @@ export function DeliveryChannelsSetting({
           {email && (
             <div className="flex items-center gap-3">
               <MailIcon className="h-5 w-5 text-muted-foreground" />
-              <div className="flex-1 text-sm font-medium">Email</div>
+              <div className="flex-1 text-sm font-medium">
+                <Trans>Email</Trans>
+              </div>
               <Toggle
                 name="emailDelivery"
                 enabled={email.enabled}
@@ -109,7 +114,8 @@ export function DeliveryChannelsSetting({
                 channel={channel}
                 emailAccountId={emailAccountId}
                 purpose={purpose}
-                featureLabel={featureLabel}
+                slackDestinationHint={slackDestinationHint}
+                directMessageHint={directMessageHint}
                 onUpdate={mutateChannels}
               />
             ))}
@@ -118,12 +124,13 @@ export function DeliveryChannelsSetting({
           {!isLoadingChannels && !hasSlack && slackAvailable && (
             <MutedText className="text-xs">
               {connectSlackCta}{" "}
-              <Link
-                href={prefixPath(emailAccountId, "/settings")}
+              <button
+                type="button"
+                onClick={openSettings}
                 className="text-foreground underline"
               >
-                Connect Slack in Settings
-              </Link>
+                <Trans>Connect Slack in Settings</Trans>
+              </button>
             </MutedText>
           )}
         </div>
@@ -136,7 +143,8 @@ function ChannelRow({
   channel,
   emailAccountId,
   purpose,
-  featureLabel,
+  slackDestinationHint,
+  directMessageHint,
   onUpdate,
 }: {
   channel: {
@@ -147,9 +155,11 @@ function ChannelRow({
   };
   emailAccountId: string;
   purpose: MessagingFeatureRoutePurpose;
-  featureLabel: string;
+  slackDestinationHint: string;
+  directMessageHint: string;
   onUpdate: () => void;
 }) {
+  const { t } = useLingui();
   const config = PROVIDER_CONFIG[channel.provider];
   const Icon = config.icon;
   const destination = getMessagingFeatureRouteSummary(
@@ -165,12 +175,15 @@ function ChannelRow({
     updateMessagingFeatureRouteAction.bind(null, emailAccountId),
     {
       onSuccess: () => {
-        toastSuccess({ description: "Settings saved" });
+        toastSuccess({ description: t`Settings saved` });
         onUpdate();
       },
       onError: (error) => {
         toastError({
-          description: getActionErrorMessage(error.error) ?? "Failed to update",
+          description: getActionErrorMessage(
+            error.error,
+            t`An unknown error occurred`,
+          ),
         });
       },
     },
@@ -192,21 +205,15 @@ function ChannelRow({
               isDm={destination.isDm}
               canSendAsDm={channel.canSendAsDm}
               onUpdate={onUpdate}
-              placeholder="Select destination"
+              placeholder={t`Select destination`}
               className="h-8 w-48 text-xs"
             />
-            <MutedText className="text-xs">
-              Pick where {featureLabel} should be delivered for this Slack
-              workspace.
-            </MutedText>
+            <MutedText className="text-xs">{slackDestinationHint}</MutedText>
           </div>
         ) : (
           <div className="space-y-1">
             <span className="text-sm font-medium">{config.name}</span>
-            <MutedText className="text-xs">
-              {featureLabel} will be sent to this connected app&apos;s direct
-              message destination.
-            </MutedText>
+            <MutedText className="text-xs">{directMessageHint}</MutedText>
           </div>
         )}
       </div>

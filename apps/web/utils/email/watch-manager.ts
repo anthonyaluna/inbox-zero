@@ -11,9 +11,22 @@ import { captureException, isInvalidGrantError } from "@/utils/error";
 import { cleanupInvalidTokens } from "@/utils/auth/cleanup-invalid-tokens";
 import type { EmailProvider } from "@/utils/email/types";
 import { createManagedOutlookSubscription } from "@/utils/outlook/subscription-manager";
-import { isMicrosoftProvider } from "@/utils/email/provider-types";
+import {
+  isGoogleProvider,
+  isMicrosoftProvider,
+} from "@/utils/email/provider-types";
 import { logErrorWithDedupe } from "@/utils/log-error-with-dedupe";
-import { clearWatchLapsedErrorIfResolved } from "@/utils/error-messages";
+import {
+  clearWatchErrorsIfResolved,
+  mailboxFullErrorKey,
+} from "@/utils/error-messages";
+import { syncGoogleEmailFromProfile } from "@/utils/auth/rename-email";
+import { classifyEmailAccountProviderIssue } from "@/utils/email/provider-health";
+import {
+  extractErrorInfo,
+  isExistingGmailPushClientError,
+  isRetryableError,
+} from "@/utils/gmail/retry";
 
 export type WatchEmailAccountResult =
   | {
@@ -51,9 +64,12 @@ async function getEmailAccountsToWatch(userIds: string[] | null) {
       email: true,
       watchEmailsExpirationDate: true,
       watchEmailsSubscriptionId: true,
+      userId: true,
+      accountId: true,
       account: {
         select: {
           provider: true,
+          providerAccountId: true,
           access_token: true,
           refresh_token: true,
           expires_at: true,
@@ -63,7 +79,9 @@ async function getEmailAccountsToWatch(userIds: string[] | null) {
       user: {
         select: {
           id: true,
+          email: true,
           aiApiKey: true,
+          errorMessages: true,
           premium: {
             select: premiumEntitlementSelect,
           },
@@ -195,6 +213,7 @@ async function watchEmailAccount(
       },
       ttlSeconds: 15 * 60,
       summaryIntervalSeconds: 5 * 60,
+      level: result.expected ? "warn" : "error",
     });
 
     return {
@@ -208,14 +227,43 @@ async function watchEmailAccount(
     };
   }
 
+  if (
+    isGoogleProvider(account.provider) &&
+    isEmailSyncDue(emailAccount.id, new Date())
+  ) {
+    try {
+      const renamed = await syncGoogleEmailFromProfile({
+        account: {
+          id: emailAccount.accountId,
+          userId: emailAccount.userId,
+          providerId: account.provider,
+          accountId: account.providerAccountId,
+        },
+        mailbox: { id: emailAccount.id, email: emailAccount.email },
+        userEmail: user.email,
+        accessToken: provider.getAccessToken(),
+      });
+      if (renamed) logger.info("Synced renamed Google mailbox address");
+    } catch (error) {
+      logger.warn("Failed to sync Google mailbox address", { error });
+    }
+  }
+
   const wasLapsed =
     !watchEmailsExpirationDate ||
     new Date(watchEmailsExpirationDate) < new Date();
 
-  if (wasLapsed) {
-    // The watch is healthy again, so clear the lapse error. This lets us
-    // notify again if the account lapses in the future.
-    await clearWatchLapsedErrorIfResolved({
+  // A full mailbox doesn't always lapse the watch, so check for its banner too.
+  const hasMailboxFullError = Boolean(
+    (user.errorMessages as Record<string, unknown> | null)?.[
+      mailboxFullErrorKey(emailAccount.id)
+    ],
+  );
+
+  if (wasLapsed || hasMailboxFullError) {
+    // The watch is healthy again, so clear its lapse and mailbox-full errors.
+    // This lets us notify again if the account lapses in the future.
+    await clearWatchErrorsIfResolved({
       userId: user.id,
       emailAccountId: emailAccount.id,
       logger,
@@ -238,11 +286,18 @@ async function watchEmails({
   provider: EmailProvider;
   logger: Logger;
 }): Promise<
-  { success: true; expirationDate: Date } | { success: false; error: unknown }
+  | { success: true; expirationDate: Date }
+  | { success: false; error: unknown; expected: boolean }
 > {
   logger.info("Watching emails");
+  let failedAccessToken: string | undefined;
 
   try {
+    try {
+      failedAccessToken = provider.getAccessToken();
+    } catch {
+      // The watch request may still refresh a missing cached access token.
+    }
     if (isMicrosoftProvider(provider.name)) {
       const result = await createManagedOutlookSubscription({
         emailAccountId,
@@ -263,8 +318,9 @@ async function watchEmails({
       }
     }
 
+    // The Outlook subscription manager already logged the underlying cause.
     const error = new Error("Provider returned no result for watch setup");
-    return { success: false, error };
+    return { success: false, error, expected: true };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
 
@@ -280,14 +336,57 @@ async function watchEmails({
       await cleanupInvalidTokens({
         emailAccountId,
         reason: isInvalidGrant ? "invalid_grant" : "insufficient_permissions",
+        failedAccessToken,
         logger,
-      });
-    } else {
-      captureException(error, { emailAccountId });
+      }).catch((cleanupError) =>
+        logger.warn("Failed to clean up watch authentication failure", {
+          cleanupError,
+        }),
+      );
+      return { success: false, error, expected: true };
     }
 
-    return { success: false, error };
+    if (isExpectedWatchFailure(error, provider.name)) {
+      return { success: false, error, expected: true };
+    }
+
+    captureException(error, { emailAccountId });
+    return { success: false, error, expected: false };
   }
+}
+
+export async function stopWatchingEmailAccount({
+  emailAccountId,
+  provider,
+  subscriptionId,
+  logger,
+}: {
+  emailAccountId: string;
+  provider: string;
+  subscriptionId: string | null;
+  logger: Logger;
+}) {
+  let emailProvider: EmailProvider;
+  try {
+    emailProvider = await createEmailProvider({
+      emailAccountId,
+      provider,
+      logger,
+    });
+  } catch (error) {
+    logger.warn("Could not create provider to unwatch account", {
+      emailAccountId,
+      error,
+    });
+    return;
+  }
+
+  await unwatchEmails({
+    emailAccountId,
+    provider: emailProvider,
+    subscriptionId,
+    logger,
+  });
 }
 
 export async function unwatchEmails({
@@ -322,4 +421,29 @@ export async function unwatchEmails({
       watchEmailsSubscriptionId: null,
     },
   });
+}
+
+// The profile lookup adds a request per account, and the hourly renewal already
+// runs close to its time budget, so each account is checked once a day in a
+// fixed hour slot instead of on every run.
+function isEmailSyncDue(emailAccountId: string, now: Date) {
+  let hash = 0;
+  for (const char of emailAccountId) {
+    hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  }
+  return hash % 24 === now.getUTCHours();
+}
+
+// Account-level issues are recorded by the provider wrapper (which disconnects
+// the account), and transient Google errors clear up on the next cron run.
+function isExpectedWatchFailure(error: unknown, providerName: string) {
+  const provider = isMicrosoftProvider(providerName) ? "microsoft" : "google";
+  if (classifyEmailAccountProviderIssue({ error, provider })) return true;
+  if (provider !== "google") return false;
+
+  const errorInfo = extractErrorInfo(error);
+  return (
+    isRetryableError(errorInfo).retryable ||
+    isExistingGmailPushClientError(errorInfo)
+  );
 }

@@ -7,7 +7,11 @@ import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 import { Button } from "@/components/Button";
 import { Button as UIButton } from "@/components/ui/button";
-import { signIn, signInWithOauth2 } from "@/utils/auth-client";
+import { signIn, signInWithSocialRedirect } from "@/utils/auth-client";
+import {
+  getInboxZeroDesktopApp,
+  type DesktopAuthProvider,
+} from "@/utils/desktop-app";
 import { WELCOME_PATH } from "@/utils/config";
 import { toastError } from "@/components/Toast";
 import { normalizeInternalPath } from "@/utils/path";
@@ -25,19 +29,29 @@ const CONNECT_MAILBOX_PATH = "/connect-mailbox";
 export function LoginForm({
   enabledProviders,
   useGoogleOauthEmulator,
+  otherOptions = false,
+  showReviewSignIn = false,
 }: {
   enabledProviders: readonly LoginProvider[];
   useGoogleOauthEmulator: boolean;
+  otherOptions?: boolean;
+  showReviewSignIn?: boolean;
 }) {
   const posthog = usePostHog();
   const searchParams = useSearchParams();
   const next = searchParams?.get("next");
   const { callbackURL, errorCallbackURL } = getAuthCallbackUrls(next);
   const appleCallbackURL = buildConnectMailboxUrl(callbackURL);
-  const showAppleLogin = enabledProviders.includes("apple");
-  const showGoogleLogin = enabledProviders.includes("google");
-  const showMicrosoftLogin = enabledProviders.includes("microsoft");
-  const showSsoLogin = enabledProviders.includes("sso");
+  const showOtherOptions =
+    otherOptions ||
+    !enabledProviders.some(
+      (provider) => provider === "google" || provider === "microsoft",
+    );
+  const showAppleLogin = showOtherOptions && enabledProviders.includes("apple");
+  const showGoogleLogin = !otherOptions && enabledProviders.includes("google");
+  const showMicrosoftLogin =
+    !otherOptions && enabledProviders.includes("microsoft");
+  const showSsoLogin = showOtherOptions && enabledProviders.includes("sso");
 
   const [loadingApple, setLoadingApple] = useState(false);
   const [loadingGoogle, setLoadingGoogle] = useState(false);
@@ -47,9 +61,12 @@ export function LoginForm({
     setLoadingGoogle(true);
     trackAuthStarted(posthog, "google");
     try {
+      if (await startDesktopAuthIfAvailable("google", callbackURL)) {
+        return;
+      }
       if (useGoogleOauthEmulator) {
-        const result = await signInWithOauth2({
-          providerId: "google",
+        const result = await signInWithSocialRedirect({
+          provider: "google",
           errorCallbackURL,
           callbackURL,
         });
@@ -93,7 +110,7 @@ export function LoginForm({
   };
 
   return (
-    <div className="flex flex-col justify-center gap-2 px-4 sm:px-16">
+    <div className="flex flex-col justify-center gap-2 px-4">
       {showGoogleLogin ? (
         <Button size="2xl" loading={loadingGoogle} onClick={handleGoogleSignIn}>
           <span className="flex items-center justify-center">
@@ -130,9 +147,8 @@ export function LoginForm({
 
       {showAppleLogin ? (
         <UIButton
-          variant="ghost"
+          variant="outline"
           size="lg"
-          className="w-full hover:scale-105 transition-transform"
           loading={loadingApple}
           onClick={() =>
             handleSocialSignIn({
@@ -145,20 +161,57 @@ export function LoginForm({
             })
           }
         >
-          Sign in with Apple
+          Continue with Apple
         </UIButton>
       ) : null}
 
-      {showSsoLogin ? (
-        <UIButton
-          variant="ghost"
-          size="lg"
-          className="w-full hover:scale-105 transition-transform"
-          asChild
-        >
-          <Link href="/login/sso">Sign in with SSO</Link>
+      {showReviewSignIn ? (
+        <UIButton variant="outline" size="lg" asChild>
+          <Link
+            href={buildRedirectUrl("/app-review/sign-in", {
+              next: callbackURL,
+            })}
+          >
+            Reviewer sign in (email & password)
+          </Link>
         </UIButton>
       ) : null}
+
+      {showOtherOptions ? (
+        <>
+          <UIButton variant="outline" size="lg" asChild>
+            <Link
+              href={buildRedirectUrl("/login/email", { next: callbackURL })}
+            >
+              Email code (existing accounts)
+            </Link>
+          </UIButton>
+          {showSsoLogin && (
+            <UIButton variant="outline" size="lg" asChild>
+              <Link
+                href={buildRedirectUrl("/login/sso", { next: callbackURL })}
+              >
+                Continue with SSO
+              </Link>
+            </UIButton>
+          )}
+          {otherOptions && (
+            <UIButton variant="ghost" size="lg" asChild>
+              <Link href={buildRedirectUrl("/login", { next: callbackURL })}>
+                Back
+              </Link>
+            </UIButton>
+          )}
+        </>
+      ) : (
+        <UIButton variant="ghost" size="lg" asChild>
+          <Link
+            href={buildRedirectUrl("/login/options", { next: callbackURL })}
+          >
+            Other options
+          </Link>
+        </UIButton>
+      )}
     </div>
   );
 }
@@ -200,6 +253,9 @@ async function handleSocialSignIn({
   setLoading(true);
   trackAuthStarted(posthog, provider);
   try {
+    if (await startDesktopAuthIfAvailable(provider, callbackURL)) {
+      return;
+    }
     await signIn.social({
       provider,
       errorCallbackURL,
@@ -248,4 +304,14 @@ function isNetworkSignInError(message: string) {
     normalizedMessage === "failed to fetch" ||
     normalizedMessage === "networkerror when attempting to fetch resource."
   );
+}
+
+async function startDesktopAuthIfAvailable(
+  provider: DesktopAuthProvider,
+  callbackPath: string,
+) {
+  const desktopApp = getInboxZeroDesktopApp();
+  if (!desktopApp) return false;
+  await desktopApp.startAuth(provider, { callbackPath });
+  return true;
 }

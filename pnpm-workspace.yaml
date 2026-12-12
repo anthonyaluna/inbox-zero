@@ -3,6 +3,10 @@ packages:
   - apps/*
 
 enableGlobalVirtualStore: true
+# With the global virtual store, pnpm 12 otherwise injects a NODE_OPTIONS resolve
+# hook into scripts. That hook bypasses Next's require hook for next.config.ts, so
+# tsconfig "@/" imports fail when `serwist build` loads the Next config.
+extendNodePath: false
 
 # Supply-chain hardening: block versions published <24h ago. Malicious npm releases
 # are typically yanked within hours, so the cooldown blocks the attack window.
@@ -10,38 +14,55 @@ minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
   - "@inboxzero/*"
   - "@inbox-zero/emulate"
-  # Next.js 16.3.0 requested explicitly; remove after the 24h maturity window.
-  - "next"
-  - "@next/*"
 
 overrides:
-  "@hono/node-server": "1.19.14"
-  "@tiptap/core": "2.27.2"
+  "@hono/node-server": "1.19.18"
+  "@tiptap/core": "3.30.6"
   "@types/react": "19.2.18"
   "@types/react-dom": "19.2.4"
-  "@xmldom/xmldom": "0.8.13"
-  axios: "1.16.1"
-  fast-xml-parser: "5.8.0"
-  ioredis: "5.10.1"
-  js-yaml: "3.14.2"
+  "@xmldom/xmldom": "0.8.15"
+  axios: "1.21.0"
+  dompurify: "3.4.17"
+  fast-xml-parser: "5.12.0"
+  # One ioredis copy for BullMQ and @chat-adapter/state-ioredis. The adapter
+  # still declares ^5.4.1, but v6 keeps legacy reply mapping and closing the
+  # ioredis 5 advisory requires a single 6.x.
+  ioredis: "6.0.0"
+  js-yaml: "3.15.2"
   jws: "4.0.1"
-  linkify-it: "5.0.1"
   lodash: "4.18.1"
-  next: "16.3.0"
-  postcss: "8.5.14"
+  next: "16.4.5"
+  postcss: "8.5.32"
+  # express@5 depends on proxy-addr ^2.0.7. 2.0.7 treats an IPv4-mapped IPv6
+  # trust subnet with an IPv4-sized prefix as trusting every IPv4 address
+  # (CVE-2026-90711). 2.0.8 rejects those prefixes.
+  proxy-addr: "2.0.8"
+  prosemirror-model: "1.25.11"
+  prosemirror-view: "1.42.2"
   svelte: "5.55.5"
-  vite: "7.3.6"
+  # @actions/* and node-gyp resolve undici 6; other deps resolve undici 7.
+  # 6.29.1 and 7.30.2 are the first patched releases for the undici advisories
+  # fixed alongside 8.12.4 (TLS validation bypass, cache poisoning, DoS).
+  "undici@>=6.0.0 <7.0.0": "6.29.1"
+  "undici@>=7.0.0 <8.0.0": "7.30.2"
+  vite: "7.3.8"
+  # These parents pin vulnerable releases exactly; patched versions are
+  # semver-compatible drop-ins.
+  "glob@13.0.6": "13.0.7"
+  "@tailwindcss/typography>postcss-selector-parser": "6.1.6"
+  "@vercel/frameworks>smol-toml": "1.9.1"
   webpack: "5.106.2"
 
 packageExtensions:
-  tiptap-markdown:
-    dependencies:
-      "@tiptap/pm": "2.26.1"
   # @hookform/resolvers imports zod/v4/core without declaring zod, which breaks
   # module resolution in isolated node_modules layouts (e.g. Turbopack builds).
   "@hookform/resolvers":
     peerDependencies:
       zod: "*"
+  # resumable-stream/ioredis imports ioredis without declaring it.
+  resumable-stream:
+    peerDependencies:
+      ioredis: "*"
 
 # Only reviewed dependencies may run install scripts.
 allowBuilds:
@@ -50,9 +71,15 @@ allowBuilds:
   "@sentry/cli": true
   braintrust: true
   core-js: true
+  # Local/desktop only. Docker, Vercel, and CI skip @inboxzero/desktop.
+  electron: true
+  electron-winstaller: true
   esbuild: true
   msgpackr-extract: true
   prisma: true
   protobufjs: true
   sharp: true
   workerd: true
+
+patchedDependencies:
+  '@sqlite.org/sqlite-wasm@3.54.1-build1': patches/@sqlite.org__sqlite-wasm@3.54.1-build1.patch

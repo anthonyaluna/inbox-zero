@@ -1,55 +1,55 @@
+import type { MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
 import { MeetingRecordingStatus } from "@/generated/prisma/enums";
 import {
+  CAPTURED_MEETING_STATUSES,
   NO_RECORDING_STATUSES,
-  RECORDED_SECTION_STATUSES,
-  STILL_CAPTURING_STATUSES,
 } from "@/utils/meeting-recorder/recording-lifecycle";
 
 type StatusBadge = {
-  label: string;
+  label: MessageDescriptor;
   variant: "default" | "secondary" | "green" | "red";
 };
-
-// The recorder has reported no progress in these states, so during the meeting
-// the event's own time window is fresher information than the status.
-const NO_PROGRESS_STATUSES: MeetingRecordingStatus[] = [
-  MeetingRecordingStatus.PENDING,
-  MeetingRecordingStatus.SCHEDULED,
-];
 
 // Waiting-room and failure states are the ones users need to act on, so they
 // are called out rather than folded into a generic "recording" state.
 const STATUS_BADGES: Record<MeetingRecordingStatus, StatusBadge> = {
   [MeetingRecordingStatus.PENDING]: {
-    label: "Scheduling",
+    label: msg`Scheduling`,
     variant: "secondary",
   },
   [MeetingRecordingStatus.SCHEDULED]: {
-    label: "Scheduled",
+    label: msg`Scheduled`,
     variant: "secondary",
   },
   [MeetingRecordingStatus.CANCELLING]: {
-    label: "Cancelling",
+    label: msg`Cancelling`,
     variant: "secondary",
   },
-  [MeetingRecordingStatus.JOINING]: { label: "Joining", variant: "secondary" },
+  [MeetingRecordingStatus.JOINING]: {
+    label: msg`Joining`,
+    variant: "secondary",
+  },
   [MeetingRecordingStatus.IN_WAITING_ROOM]: {
-    label: "Waiting to be let in",
+    label: msg`Waiting to be let in`,
     variant: "default",
   },
   [MeetingRecordingStatus.IN_CALL]: {
-    label: "In the call",
+    label: msg`Notetaker joined`,
     variant: "default",
   },
-  [MeetingRecordingStatus.RECORDING]: { label: "Recording", variant: "green" },
+  [MeetingRecordingStatus.RECORDING]: {
+    label: msg`Recording`,
+    variant: "green",
+  },
   [MeetingRecordingStatus.CALL_ENDED]: {
-    label: "Processing",
+    label: msg`Processing`,
     variant: "secondary",
   },
-  [MeetingRecordingStatus.DONE]: { label: "Recorded", variant: "green" },
-  [MeetingRecordingStatus.FAILED]: { label: "Failed", variant: "red" },
+  [MeetingRecordingStatus.DONE]: { label: msg`Recorded`, variant: "green" },
+  [MeetingRecordingStatus.FAILED]: { label: msg`Failed`, variant: "red" },
   [MeetingRecordingStatus.CANCELLED]: {
-    label: "Cancelled",
+    label: msg`Cancelled`,
     variant: "secondary",
   },
 };
@@ -68,24 +68,19 @@ export function getRecordingStatusBadge({
   const start = new Date(startTime);
   const end = new Date(endTime);
 
-  if (
-    start <= now &&
-    now < end &&
-    (!status || NO_PROGRESS_STATUSES.includes(status))
-  ) {
-    return { label: "Ongoing", variant: "green" };
+  if (start <= now && now < end) {
+    if (!status) {
+      return { label: msg`Call in progress`, variant: "secondary" };
+    }
+    if (status === MeetingRecordingStatus.SCHEDULED) {
+      return { label: msg`Waiting to join`, variant: "secondary" };
+    }
   }
 
-  if (end <= now && status) {
-    if (!RECORDED_SECTION_STATUSES.includes(status)) return null;
-    // A recorder still capturing past the scheduled end means the call ran
-    // long, so show the recording wrapping up rather than the stale live badge.
-    if (STILL_CAPTURING_STATUSES.includes(status)) {
-      return STATUS_BADGES[MeetingRecordingStatus.CALL_ENDED];
-    }
-    if (NO_RECORDING_STATUSES.includes(status)) {
-      return { label: "Not recorded", variant: "red" };
-    }
+  if (end <= now && status && !CAPTURED_MEETING_STATUSES.includes(status)) {
+    return NO_RECORDING_STATUSES.includes(status)
+      ? { label: msg`Not recorded`, variant: "red" }
+      : null;
   }
 
   return status ? STATUS_BADGES[status] : null;

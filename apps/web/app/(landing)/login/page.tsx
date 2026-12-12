@@ -1,5 +1,7 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
+import dynamic from "next/dynamic";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { LoginForm } from "@/app/(landing)/login/LoginForm";
@@ -9,12 +11,12 @@ import {
 } from "@/app/(landing)/login/messages";
 import { env } from "@/env";
 import { auth } from "@/utils/auth";
-import { isGoogleOauthEmulationEnabled } from "@/utils/google/oauth";
+import { isGoogleOauthEmulationEnabled } from "@/utils/gmail/oauth";
+import { shouldShowMcpReviewSignIn } from "@/utils/app-review-demo";
 import { getEnabledLoginProviders } from "@/utils/oauth/login-providers";
 import { AlertBasic } from "@/components/Alert";
 import { Button } from "@/components/ui/button";
 import { WELCOME_PATH } from "@/utils/config";
-import { CrispChatLoggedOutVisible } from "@/components/CrispChat";
 import { MutedText } from "@/components/Typography";
 import { normalizeInternalPath } from "@/utils/path";
 import {
@@ -23,6 +25,10 @@ import {
   getBrandTitle,
   getPossessiveBrandName,
 } from "@/utils/branding";
+
+const CrispChatLoggedOutVisible = dynamic(() =>
+  import("@/components/CrispChat").then((mod) => mod.CrispChatLoggedOutVisible),
+);
 
 export const metadata: Metadata = {
   title: getBrandTitle("Log in"),
@@ -33,8 +39,15 @@ export const metadata: Metadata = {
 export default async function AuthenticationPage(props: {
   searchParams?: Promise<Record<string, string>>;
 }) {
-  const searchParams = await props.searchParams;
-  const session = await auth();
+  const [searchParams, cookieStore] = await Promise.all([
+    props.searchParams,
+    cookies(),
+  ]);
+  const hasSessionCookie =
+    Boolean(cookieStore.get("__Secure-better-auth.session_token")?.value) ||
+    Boolean(cookieStore.get("better-auth.session_token")?.value);
+  const session =
+    hasSessionCookie && !searchParams?.error ? await auth() : null;
   const nextPath = normalizeInternalPath(searchParams?.next);
   const isSelfHosted = env.NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS;
 
@@ -43,9 +56,10 @@ export default async function AuthenticationPage(props: {
   }
 
   const enabledProviders = Array.from(getEnabledLoginProviders());
+  const showReviewSignIn = shouldShowMcpReviewSignIn(nextPath);
 
   return (
-    <div className="flex h-screen flex-col justify-center text-foreground">
+    <div className="flex min-h-screen flex-col justify-center py-10 text-foreground">
       <div className="mx-auto flex w-full flex-col justify-center space-y-6 sm:w-[350px]">
         <div className="flex flex-col text-center">
           <h1 className="font-title text-2xl text-foreground">Sign In</h1>
@@ -58,6 +72,7 @@ export default async function AuthenticationPage(props: {
             <LoginForm
               enabledProviders={enabledProviders}
               useGoogleOauthEmulator={isGoogleOauthEmulationEnabled()}
+              showReviewSignIn={showReviewSignIn}
             />
           </Suspense>
         </div>

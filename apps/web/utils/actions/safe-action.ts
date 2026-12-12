@@ -12,11 +12,15 @@ import { isAdmin } from "@/utils/admin";
 import {
   captureException,
   EMAIL_PROVIDER_RATE_LIMIT_MESSAGE,
+  GMAIL_SERVICE_UNAVAILABLE_MESSAGE,
+  isGmailServiceUnavailableError,
   SafeError,
+  UNEXPECTED_ACTION_ERROR_MESSAGE,
 } from "@/utils/error";
 import { env } from "@/env";
 import { runWithAuditContext, setAuditContext } from "@/utils/audit/context";
 import { isEmailProviderRateLimitError } from "@/utils/email/is-provider-rate-limit-error";
+import { isGoogleProvider } from "@/utils/email/provider-types";
 
 const baseClient = createSafeActionClient({
   defineMetadataSchema() {
@@ -47,10 +51,17 @@ const baseClient = createSafeActionClient({
       error,
       provider: context?.provider,
     });
+    const isGmailUnavailable =
+      isGoogleProvider(context?.provider) &&
+      isGmailServiceUnavailableError(error);
 
     // Expected user-facing rejections are shown to the client and never sent
     // to Sentry.
-    if (error instanceof SafeError || isProviderRateLimit) {
+    if (
+      error instanceof SafeError ||
+      isProviderRateLimit ||
+      isGmailUnavailable
+    ) {
       logger.warn("Server action error:", {
         metadata,
         bindArgsClientInputs,
@@ -76,6 +87,7 @@ const baseClient = createSafeActionClient({
       console.error("Error in server action", error);
     }
     if (isProviderRateLimit) return EMAIL_PROVIDER_RATE_LIMIT_MESSAGE;
+    if (isGmailUnavailable) return GMAIL_SERVICE_UNAVAILABLE_MESSAGE;
     if (error instanceof SafeError) return error.message;
 
     captureException(error, {
@@ -89,7 +101,7 @@ const baseClient = createSafeActionClient({
       },
     });
 
-    return "An unknown error occurred.";
+    return UNEXPECTED_ACTION_ERROR_MESSAGE;
   },
 }).use(async ({ next, metadata }) => {
   const requestId = randomUUID();
@@ -126,7 +138,7 @@ const baseClient = createSafeActionClient({
 export const actionClient = baseClient
   .bindArgsSchemas<[emailAccountId: z.ZodString]>([z.string()])
   .use(async ({ next, metadata, bindArgsClientInputs, ctx }) => {
-    const session = await auth();
+    const session = await auth(undefined, { writeCookies: false });
 
     if (!session?.user) throw new SafeError("Unauthorized");
     const userEmail = session.user.email;
@@ -192,7 +204,7 @@ export const actionClient = baseClient
 // doesn't bind to a specific email
 export const actionClientUser = baseClient.use(
   async ({ next, metadata, ctx }) => {
-    const session = await auth();
+    const session = await auth(undefined, { writeCookies: false });
 
     if (!session?.user) {
       // expected when the session has expired or the user logged out
@@ -211,7 +223,7 @@ export const actionClientUser = baseClient.use(
       logger,
       run: () =>
         next({
-          ctx: { ...ctx, userId, userEmail, logger },
+          ctx: { ...ctx, userId, userEmail, logger, session },
         }),
     });
   },
@@ -219,7 +231,7 @@ export const actionClientUser = baseClient.use(
 
 export const adminActionClient = baseClient.use(
   async ({ next, metadata, ctx }) => {
-    const session = await auth();
+    const session = await auth(undefined, { writeCookies: false });
     if (!session?.user) throw new SafeError("Unauthorized");
     if (!isAdmin({ email: session.user.email }))
       throw new SafeError("Unauthorized");
@@ -230,7 +242,7 @@ export const adminActionClient = baseClient.use(
     return runInstrumentedAction({
       actionName: metadata.name,
       logger,
-      run: () => next({ ctx: { ...ctx, logger } }),
+      run: () => next({ ctx: { ...ctx, logger, session } }),
     });
   },
 );

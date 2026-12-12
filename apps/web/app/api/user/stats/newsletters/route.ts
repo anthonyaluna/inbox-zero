@@ -1,27 +1,26 @@
+import { enrichSenderStats } from "@/utils/senders/enrich";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import {
-  canonicalizeEmailAddress,
-  getNewsletterSenderDisplayName,
-} from "@/utils/email";
+import { canonicalizeEmailAddress } from "@/utils/email";
 import type { EmailProvider } from "@/utils/email/types";
 import type { Logger } from "@/utils/logger";
 import { withEmailProvider } from "@/utils/middleware";
-import { getSenderEmailStats } from "@/utils/sender-stats";
+import {
+  getSenderEmailStats,
+  senderStatsOrderBySchema,
+} from "@/utils/sender-stats";
 import {
   filterNewsletters,
-  findAutoArchiveFilters,
-  findNewsletterStatus,
-  findSenderLabelFilters,
   getEmailFilters,
   getNewsletterStatuses,
 } from "@/utils/senders/filters";
 
 const newsletterStatsQuery = z.object({
-  limit: z.coerce.number().nullish(),
+  limit: z.coerce.number().int().positive().nullish(),
+  cursor: z.string().trim().min(1).max(2048).optional(),
   fromDate: z.coerce.number().nullish(),
   toDate: z.coerce.number().nullish(),
-  orderBy: z.enum(["emails", "unread", "unarchived"]).optional(),
+  orderBy: senderStatsOrderBySchema.optional(),
   orderDirection: z.enum(["asc", "desc"]).optional(),
   types: z
     .array(z.enum(["read", "unread", "archived", "unarchived", ""]))
@@ -51,7 +50,7 @@ async function getEmailMessages(
   const { emailAccountId, emailProvider, logger } = options;
   const types = getTypeFilters(options.types);
 
-  const [counts, emailFilters, newsletterStatuses] = await Promise.all([
+  const [senderStats, emailFilters, newsletterStatuses] = await Promise.all([
     getSenderEmailStats({
       emailAccountId,
       fromDate: options.fromDate,
@@ -64,40 +63,34 @@ async function getEmailMessages(
       orderBy: options.orderBy,
       orderDirection: options.orderDirection,
       limit: options.limit,
-      logger,
+      cursor: options.cursor,
     }),
     getEmailFilters(emailProvider, logger),
     getNewsletterStatuses({ emailAccountId }),
   ]);
 
-  const newsletters = counts.map((email) => {
-    const from = canonicalizeEmailAddress(email.from);
-    return {
-      name: from,
-      fromName: getNewsletterSenderDisplayName({
-        email: from,
-        fromName: email.fromName,
-        minFromName: email.minFromName,
-        maxFromName: email.fromName,
-      }),
-      value: email.count,
-      inboxEmails: email.inboxEmails,
-      readEmails: email.readEmails,
-      unsubscribeLink: email.unsubscribeLink,
-      autoArchived: findAutoArchiveFilters(
-        emailFilters,
-        from,
-        emailProvider,
-      )[0],
-      labelFilters: findSenderLabelFilters(emailFilters, from),
-      status: findNewsletterStatus(newsletterStatuses, from),
-    };
+  const { senders: newsletters, statusBySender } = enrichSenderStats({
+    stats: senderStats.senders,
+    emailFilters,
+    emailProvider,
+    newsletterStatuses,
   });
+  const canonicalSearch = options.search
+    ? canonicalizeEmailAddress(options.search)
+    : "";
+  const searchedSenderStatus = canonicalSearch
+    ? statusBySender.get(canonicalSearch)
+    : undefined;
 
-  if (!options.filters?.length) return { newsletters };
-
+  // Cursor pages the aggregated sender list. Status filters run after that,
+  // so a filtered page can be shorter than `limit` while `nextCursor` continues
+  // from the last aggregated sender.
   return {
-    newsletters: filterNewsletters(newsletters, options.filters),
+    newsletters: options.filters?.length
+      ? filterNewsletters(newsletters, options.filters)
+      : newsletters,
+    nextCursor: senderStats.nextCursor,
+    searchedSenderStatus,
   };
 }
 
@@ -112,8 +105,9 @@ export const GET = withEmailProvider(
       limit: searchParams.get("limit"),
       fromDate: searchParams.get("fromDate"),
       toDate: searchParams.get("toDate"),
-      orderBy: searchParams.get("orderBy"),
+      orderBy: searchParams.get("orderBy") || undefined,
       orderDirection: searchParams.get("orderDirection") || undefined,
+      cursor: searchParams.get("cursor") || undefined,
       types: searchParams.get("types")?.split(",") || [],
       filters: searchParams.get("filters")?.split(",") || [],
       includeMissingUnsubscribe:

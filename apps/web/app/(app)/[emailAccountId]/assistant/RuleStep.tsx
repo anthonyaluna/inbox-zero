@@ -1,3 +1,4 @@
+import { Trans, useLingui } from "@lingui/react/macro";
 import { Button } from "@/components/ui/button";
 import {
   TrashIcon,
@@ -23,9 +24,9 @@ function DeleteButton({
 }) {
   return (
     <Button
-      size="icon"
+      size="iconSm"
       variant="ghost"
-      className="size-8 mt-1"
+      className="mt-1"
       aria-label={ariaLabel}
       onClick={onClick}
     >
@@ -57,6 +58,7 @@ function OptionsMenu({
   isManualMode?: boolean;
   extraOptions?: React.ReactNode;
 }) {
+  const { t } = useLingui();
   const hasOptions =
     onAddDelay ||
     onRemoveDelay ||
@@ -72,10 +74,10 @@ function OptionsMenu({
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button
-          size="icon"
+          size="iconSm"
           variant="ghost"
-          className="size-8 mt-1"
-          aria-label="More options"
+          className="mt-1"
+          aria-label={t`More options`}
         >
           <MoreHorizontalIcon className="size-4 text-muted-foreground" />
         </Button>
@@ -85,37 +87,37 @@ function OptionsMenu({
         {onUsePrompt && !isPromptMode && (
           <DropdownMenuItem onClick={onUsePrompt}>
             <SparklesIcon className="mr-2 size-4" />
-            Use prompt
+            <Trans>Use prompt</Trans>
           </DropdownMenuItem>
         )}
         {onUseLabel && isPromptMode && (
           <DropdownMenuItem onClick={onUseLabel}>
             <SparklesIcon className="mr-2 size-4" />
-            Use label
+            <Trans>Use label</Trans>
           </DropdownMenuItem>
         )}
         {onSetManually && !isManualMode && (
           <DropdownMenuItem onClick={onSetManually}>
             <PenLineIcon className="mr-2 size-4" />
-            Set content manually
+            <Trans>Set content manually</Trans>
           </DropdownMenuItem>
         )}
         {onUseAiDraft && isManualMode && (
           <DropdownMenuItem onClick={onUseAiDraft}>
             <SparklesIcon className="mr-2 size-4" />
-            Use AI draft
+            <Trans>Use AI draft</Trans>
           </DropdownMenuItem>
         )}
         {onAddDelay && !hasDelay && (
           <DropdownMenuItem onClick={onAddDelay}>
             <ClockIcon className="mr-2 size-4" />
-            Add delay
+            <Trans>Add delay</Trans>
           </DropdownMenuItem>
         )}
         {onRemoveDelay && hasDelay && (
           <DropdownMenuItem onClick={onRemoveDelay}>
             <ClockIcon className="mr-2 size-4" />
-            Remove delay
+            <Trans>Remove delay</Trans>
           </DropdownMenuItem>
         )}
       </DropdownMenuContent>
@@ -181,7 +183,9 @@ function CardLayoutRight({
   className?: string;
 }) {
   return (
-    <div className={cn("space-y-2 mx-auto w-full", className)}>{children}</div>
+    <div className={cn("min-w-0 space-y-2 mx-auto w-full", className)}>
+      {children}
+    </div>
   );
 }
 
@@ -218,7 +222,7 @@ export function RuleStep({
 }) {
   return (
     <div className="flex items-start gap-3">
-      <div className="relative flex-1">
+      <div className="relative min-w-0 flex-1">
         <CardLayout>
           {leftContent && <div className="shrink-0">{leftContent}</div>}
           <CardLayoutRight>{rightContent}</CardLayoutRight>

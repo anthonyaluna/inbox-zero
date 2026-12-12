@@ -1,5 +1,6 @@
 "use client";
 
+import { Trans } from "@lingui/react/macro";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,19 +11,21 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { InviteMemberModal } from "@/components/InviteMemberModal";
-import { useCurrentOrganization } from "@/hooks/useCurrentOrganization";
 
-export function TeamSection() {
-  const organization = useCurrentOrganization();
+export function TeamSection({ organizationId }: { organizationId?: string }) {
   const [isInviteDialogOpen, setIsInviteDialogOpen] = useState(false);
 
   return (
     <>
       <Item size="sm">
         <ItemContent>
-          <ItemTitle>Invite members</ItemTitle>
+          <ItemTitle>
+            <Trans>Invite members</Trans>
+          </ItemTitle>
           <ItemDescription>
-            Share your plan by inviting teammates to your organization.
+            <Trans>
+              Share your plan by inviting teammates to your organization.
+            </Trans>
           </ItemDescription>
         </ItemContent>
         <ItemActions>
@@ -31,13 +34,13 @@ export function TeamSection() {
             variant="outline"
             onClick={() => setIsInviteDialogOpen(true)}
           >
-            Invite
+            <Trans>Invite</Trans>
           </Button>
         </ItemActions>
       </Item>
 
       <InviteMemberModal
-        organizationId={organization?.id}
+        organizationId={organizationId}
         open={isInviteDialogOpen}
         onOpenChange={setIsInviteDialogOpen}
         trigger={null}

@@ -12,11 +12,11 @@ import {
   getUserTier,
   isAdminForPremium,
   isOnHigherTier,
-  isPremiumRecord,
-  getUnsubscribePeriod,
   premiumEntitlementSelect,
 } from "@/utils/premium";
+import { consumeUnsubscribeCredit } from "@/utils/premium/unsubscribe-credits";
 import {
+  getAdminGrantExpiresAt,
   grantPremiumAdmin,
   upgradeToPremiumLemon,
 } from "@/utils/premium/server";
@@ -24,10 +24,14 @@ import {
   getStripeBillingQuantity,
   syncPremiumSeats,
 } from "@/utils/premium/seats";
+import {
+  assertCanManageBilling,
+  billingAccessPremiumSelect,
+  billingAccessSelect,
+} from "@/utils/premium/billing-access";
 import { changePremiumStatusSchema } from "@/app/(app)/admin/validation";
 import { activateLemonLicenseKey } from "@/ee/billing/lemon/index";
 import { PremiumTier } from "@/generated/prisma/enums";
-import { ONE_MONTH_MS, ONE_YEAR_MS } from "@/utils/date";
 import {
   BRIEF_MY_MEETING_PRICE_ID_ANNUALLY,
   BRIEF_MY_MEETING_PRICE_ID_MONTHLY,
@@ -40,6 +44,7 @@ import {
 import { activateLicenseKeySchema } from "@/utils/actions/premium.validation";
 import { SafeError } from "@/utils/error";
 import { createPremiumForUser } from "@/utils/premium/create-premium";
+import { TEN_YEARS_MS } from "@/utils/date";
 import { getStripe } from "@/ee/billing/stripe";
 import {
   trackStripeCheckoutCreated,
@@ -51,61 +56,12 @@ import {
   getConversionClickMetadata,
 } from "@/utils/analytics/server-conversion-events";
 
-const TEN_YEARS = 10 * 365 * 24 * 60 * 60 * 1000;
 const checkoutOfferSchema = z.enum(["BRIEF_MY_MEETING"]);
 
 export const decrementUnsubscribeCreditAction = actionClientUser
   .metadata({ name: "decrementUnsubscribeCredit" })
   .action(async ({ ctx: { userId } }) => {
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        premium: {
-          select: {
-            id: true,
-            unsubscribeCredits: true,
-            unsubscribeMonth: true,
-            ...premiumEntitlementSelect,
-          },
-        },
-      },
-    });
-
-    if (!user) throw new SafeError("User not found");
-
-    const isUserPremium = isPremiumRecord(user.premium);
-    if (isUserPremium) return;
-
-    const currentPeriod = getUnsubscribePeriod();
-
-    // create premium row for user if it doesn't already exist
-    const premium = user.premium || (await createPremiumForUser({ userId }));
-
-    const resetResult = await prisma.premium.updateMany({
-      where: {
-        id: premium.id,
-        OR: [
-          { unsubscribeMonth: null },
-          { unsubscribeMonth: { not: currentPeriod } },
-        ],
-      },
-      data: {
-        // reset and use a credit
-        unsubscribeCredits: env.NEXT_PUBLIC_FREE_UNSUBSCRIBE_CREDITS - 1,
-        unsubscribeMonth: currentPeriod,
-      },
-    });
-
-    if (resetResult.count > 0) return;
-
-    await prisma.premium.updateMany({
-      where: {
-        id: premium.id,
-        unsubscribeMonth: currentPeriod,
-        unsubscribeCredits: { gt: 0 },
-      },
-      data: { unsubscribeCredits: { decrement: 1 } },
-    });
+    await consumeUnsubscribeCredit({ userId });
   });
 
 export const updateMultiAccountPremiumAction = actionClientUser
@@ -283,7 +239,7 @@ export const activateLicenseKeyAction = actionClientUser
       lemonSqueezyVariantId: lemonSqueezyLicense.data?.meta.variant_id || null,
       lemonSqueezySubscriptionId: null,
       lemonSqueezySubscriptionItemId: null,
-      lemonSqueezyRenewsAt: new Date(Date.now() + TEN_YEARS),
+      lemonSqueezyRenewsAt: new Date(Date.now() + TEN_YEARS_MS),
     });
   });
 
@@ -294,44 +250,42 @@ export const adminChangePremiumStatusAction = adminActionClient
     async ({
       parsedInput: { email, period, count, emailAccountsAccess, upgrade },
     }) => {
+      const normalizedEmail = email.trim().toLowerCase();
       const userToUpgrade = await prisma.emailAccount.findUnique({
-        where: { email },
+        where: { email: normalizedEmail },
         select: {
           id: true,
           user: { select: { id: true, premiumId: true } },
         },
       });
 
-      if (!userToUpgrade?.user) throw new SafeError("User not found");
+      if (!userToUpgrade?.user) {
+        if (upgrade) {
+          const grant = {
+            tier: period,
+            count: count || 1,
+            emailAccountsAccess: emailAccountsAccess ?? null,
+          };
+          await prisma.pendingPremiumGrant.upsert({
+            where: { email: normalizedEmail },
+            create: { email: normalizedEmail, ...grant },
+            update: grant,
+          });
+          return { pending: true };
+        }
+
+        const { count: deleted } = await prisma.pendingPremiumGrant.deleteMany({
+          where: { email: normalizedEmail },
+        });
+        if (!deleted) throw new SafeError("User not found");
+        return { pending: true };
+      }
 
       if (upgrade) {
-        const getGrantExpiresAt = (period: PremiumTier): Date | null => {
-          const now = new Date();
-          switch (period) {
-            case PremiumTier.BASIC_ANNUALLY:
-            case PremiumTier.PRO_ANNUALLY:
-            case PremiumTier.STARTER_ANNUALLY:
-            case PremiumTier.PLUS_ANNUALLY:
-            case PremiumTier.PROFESSIONAL_ANNUALLY:
-              return new Date(now.getTime() + ONE_YEAR_MS * (count || 1));
-            case PremiumTier.BASIC_MONTHLY:
-            case PremiumTier.PRO_MONTHLY:
-            case PremiumTier.STARTER_MONTHLY:
-            case PremiumTier.PLUS_MONTHLY:
-            case PremiumTier.PROFESSIONAL_MONTHLY:
-            case PremiumTier.COPILOT_MONTHLY:
-              return new Date(now.getTime() + ONE_MONTH_MS * (count || 1));
-            case PremiumTier.LIFETIME:
-              return new Date(now.getTime() + TEN_YEARS);
-            default:
-              return null;
-          }
-        };
-
         await grantPremiumAdmin({
           userId: userToUpgrade.user.id,
           tier: period,
-          adminGrantExpiresAt: getGrantExpiresAt(period),
+          adminGrantExpiresAt: getAdminGrantExpiresAt({ tier: period, count }),
           emailAccountsAccess,
         });
       } else if (userToUpgrade.user.premiumId) {
@@ -346,6 +300,8 @@ export const adminChangePremiumStatusAction = adminActionClient
       } else {
         throw new SafeError("User not premium.");
       }
+
+      return { pending: false };
     },
   );
 
@@ -374,21 +330,22 @@ export const updateStripeInvoiceEmailsAction = actionClientUser
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
+        ...billingAccessSelect,
         premium: {
           select: {
-            id: true,
+            ...billingAccessPremiumSelect,
             stripeCustomerId: true,
-            admins: { select: { id: true } },
           },
         },
       },
     });
 
-    if (!user?.premium?.stripeCustomerId) {
-      throw new SafeError("Stripe billing account not found");
+    if (!user) {
+      throw new SafeError("User not found");
     }
-    if (!isAdminForPremium(user.premium.admins, userId)) {
-      throw new SafeError("Not admin");
+    assertCanManageBilling(userId, user);
+    if (!user.premium?.stripeCustomerId) {
+      throw new SafeError("Stripe billing account not found");
     }
 
     await prisma.premium.update({
@@ -405,13 +362,13 @@ export const getBillingPortalUrlAction = actionClientUser
   .action(async ({ ctx: { userId, logger }, parsedInput: { tier } }) => {
     const priceId = tier ? getStripePriceId({ tier }) : undefined;
 
-    const stripe = getStripe();
-
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
+        ...billingAccessSelect,
         premium: {
           select: {
+            ...billingAccessPremiumSelect,
             stripeCustomerId: true,
             stripeSubscriptionId: true,
             stripeSubscriptionItemId: true,
@@ -424,10 +381,19 @@ export const getBillingPortalUrlAction = actionClientUser
       },
     });
 
-    if (!user?.premium?.stripeCustomerId) {
+    if (!user) {
+      throw new SafeError("User not found");
+    }
+    assertCanManageBilling(userId, user);
+    if (!user.premium) {
+      throw new SafeError("Premium subscription not found");
+    }
+    if (!user.premium.stripeCustomerId) {
       logger.error("Stripe customer id not found");
       throw new SafeError("Stripe customer id not found");
     }
+
+    const stripe = getStripe();
 
     const subscription =
       priceId &&
@@ -453,29 +419,39 @@ export const getBillingPortalUrlAction = actionClientUser
       priceId,
       users: user.premium?.users || [],
     });
+    const planChangeItem = getStripePlanChangeItem({
+      subscription,
+      storedSubscriptionItemId: user.premium.stripeSubscriptionItemId,
+    });
+    if (priceId && subscription && !planChangeItem) {
+      throw new SafeError(
+        "We couldn't change your plan. Your subscription has not been changed.",
+      );
+    }
+    const confirmFlow =
+      subscription &&
+      user.premium.stripeSubscriptionId &&
+      planChangeItem &&
+      priceId
+        ? {
+            type: "subscription_update_confirm" as const,
+            subscription_update_confirm: {
+              subscription: user.premium.stripeSubscriptionId,
+              items: [
+                {
+                  id: planChangeItem.id,
+                  price: priceId,
+                  quantity,
+                },
+              ],
+            },
+          }
+        : undefined;
 
     const { url } = await stripe.billingPortal.sessions.create({
       customer: user.premium.stripeCustomerId,
       return_url: `${env.NEXT_PUBLIC_BASE_URL}/premium`,
-      flow_data:
-        subscription &&
-        user.premium.stripeSubscriptionId &&
-        user.premium.stripeSubscriptionItemId &&
-        priceId
-          ? {
-              type: "subscription_update_confirm",
-              subscription_update_confirm: {
-                subscription: user.premium.stripeSubscriptionId,
-                items: [
-                  {
-                    id: user.premium.stripeSubscriptionItemId,
-                    price: priceId,
-                    quantity,
-                  },
-                ],
-              },
-            }
-          : undefined,
+      flow_data: confirmFlow,
     });
 
     return { url };
@@ -487,8 +463,10 @@ export const endStripeTrialAction = actionClientUser
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
+        ...billingAccessSelect,
         premium: {
           select: {
+            ...billingAccessPremiumSelect,
             stripeSubscriptionId: true,
             stripeSubscriptionStatus: true,
           },
@@ -496,7 +474,12 @@ export const endStripeTrialAction = actionClientUser
       },
     });
 
-    const premium = user?.premium;
+    if (!user) {
+      throw new SafeError("User not found");
+    }
+    assertCanManageBilling(userId, user);
+
+    const premium = user.premium;
     if (!premium?.stripeSubscriptionId) {
       throw new SafeError("Stripe subscription not found");
     }
@@ -526,9 +509,11 @@ export const generateCheckoutSessionAction = actionClientUser
     z.object({
       tier: z.nativeEnum(PremiumTier),
       offer: checkoutOfferSchema.optional(),
+      fromDesktopApp: z.boolean().optional(),
     }),
   )
-  .action(async ({ ctx: { userId, logger }, parsedInput: { tier, offer } }) => {
+  .action(async ({ ctx: { userId, logger }, parsedInput }) => {
+    const { tier, offer, fromDesktopApp } = parsedInput;
     const priceId = getCheckoutPriceId({ tier, offer });
 
     if (!priceId) throw new SafeError("Unknown tier. Contact support.");
@@ -536,12 +521,12 @@ export const generateCheckoutSessionAction = actionClientUser
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
+        ...billingAccessSelect,
         email: true,
         utms: true,
-        _count: { select: { emailAccounts: true } },
         premium: {
           select: {
-            id: true,
+            ...billingAccessPremiumSelect,
             stripeCustomerId: true,
             stripeSubscriptionId: true,
             stripeSubscriptionStatus: true,
@@ -557,6 +542,7 @@ export const generateCheckoutSessionAction = actionClientUser
       logger.error("User not found");
       throw new SafeError("User not found");
     }
+    assertCanManageBilling(userId, user);
 
     if (
       user.premium?.stripeSubscriptionId &&
@@ -596,7 +582,9 @@ export const generateCheckoutSessionAction = actionClientUser
 
     const quantity = getStripeBillingQuantity({
       priceId,
-      users: user.premium?.users || [{ _count: user._count }],
+      users: user.premium?.users || [
+        { _count: { emailAccounts: user.emailAccounts.length } },
+      ],
     });
     const cookieStore = await cookies();
     const conversionAttributionId = cookieStore.get(
@@ -612,14 +600,21 @@ export const generateCheckoutSessionAction = actionClientUser
         fbp: cookieStore.get("_fbp")?.value,
       }),
     };
+    const isFirstStripeSubscription = !user.premium?.stripeSubscriptionId;
 
     const checkoutParams: Stripe.Checkout.SessionCreateParams = {
       customer: stripeCustomerId,
-      success_url: `${env.NEXT_PUBLIC_BASE_URL}/api/stripe/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${env.NEXT_PUBLIC_BASE_URL}/premium`,
+      // Desktop checkout opens in the system browser, which is usually signed
+      // out, so it returns to a public page rather than the app.
+      success_url: fromDesktopApp
+        ? `${env.NEXT_PUBLIC_BASE_URL}/checkout-complete?session_id={CHECKOUT_SESSION_ID}`
+        : `${env.NEXT_PUBLIC_BASE_URL}/api/stripe/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: fromDesktopApp
+        ? `${env.NEXT_PUBLIC_BASE_URL}/checkout-complete?status=canceled`
+        : `${env.NEXT_PUBLIC_BASE_URL}/premium`,
       mode: "subscription",
       subscription_data: {
-        trial_period_days: 7,
+        ...(isFirstStripeSubscription ? { trial_period_days: 7 } : {}),
         ...(Object.keys(conversionMetadata).length
           ? {
               metadata: conversionMetadata,
@@ -666,4 +661,17 @@ function getCheckoutPriceId({
   }
 
   return getStripePriceId({ tier });
+}
+
+function getStripePlanChangeItem({
+  subscription,
+  storedSubscriptionItemId,
+}: {
+  subscription: Stripe.Subscription | null;
+  storedSubscriptionItemId: string | null | undefined;
+}) {
+  const items = subscription?.items.data ?? [];
+  const storedItem = items.find((item) => item.id === storedSubscriptionItemId);
+  if (storedItem) return storedItem;
+  if (items.length === 1) return items[0];
 }

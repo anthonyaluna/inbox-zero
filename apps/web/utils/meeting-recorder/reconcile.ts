@@ -11,6 +11,7 @@ import {
   type Meeting,
   type MeetingRecording,
 } from "@/generated/prisma/client";
+import { calendarConnectionProviderSelect } from "@/utils/calendar/event-provider";
 import type { CalendarEvent } from "@/utils/calendar/event-types";
 import { fetchCalendarEventsInWindow } from "@/utils/calendar/fetch-events-in-window";
 import { captureException } from "@/utils/error";
@@ -62,17 +63,55 @@ interface RecorderAccount {
   name: string | null;
 }
 
+/**
+ * What `reconcileAccount` needs per account, loaded for every account in one
+ * query so the cron does not issue the same lookups once per account.
+ * Booked meetings are snapshotted from `now` onwards; each account narrows
+ * them to its own reconcile window when it runs.
+ */
+export function getReconcileAccountSelect(now: Date) {
+  return {
+    id: true,
+    email: true,
+    meetingRecorderJoinRule: true,
+    name: true,
+    calendarConnections: {
+      where: { isConnected: true },
+      select: calendarConnectionProviderSelect,
+    },
+    meetings: {
+      where: {
+        recordingId: { not: null },
+        startTime: { gte: now },
+        recording: { status: { in: CANCELLABLE_STATUSES } },
+      },
+      select: {
+        id: true,
+        calendarEventId: true,
+        recordingId: true,
+        startTime: true,
+      },
+    },
+  } satisfies Prisma.EmailAccountSelect;
+}
+
+type ReconcileAccount = Prisma.EmailAccountGetPayload<{
+  select: ReturnType<typeof getReconcileAccountSelect>;
+}>;
+
 export async function reconcileAccount({
   emailAccount,
   logger,
 }: {
-  emailAccount: RecorderAccount;
+  emailAccount: ReconcileAccount;
   logger: Logger;
 }): Promise<void> {
   const timeMin = new Date();
   const timeMax = addMinutes(timeMin, RECONCILE_WINDOW_MINUTES);
 
+  logger.info("Starting calendar fetch for meeting recorder reconciliation");
   const { events, complete } = await fetchCalendarEventsInWindow({
+    connections: emailAccount.calendarConnections,
     emailAccountId: emailAccount.id,
     timeMin,
     timeMax,
@@ -81,13 +120,25 @@ export async function reconcileAccount({
   });
 
   const videoEvents = events.filter((event) => event.videoConferenceLink);
+  logger.info("Completed calendar fetch for meeting recorder reconciliation", {
+    eventCount: events.length,
+    videoEventCount: videoEvents.length,
+    complete,
+  });
 
   for (const event of videoEvents) {
+    const eventLogger = logger.with({ calendarEventId: event.id });
+    eventLogger.info("Starting calendar event reconciliation");
+
     try {
-      await reconcileSingleEvent({ emailAccount, event, logger });
+      await reconcileSingleEvent({
+        emailAccount,
+        event,
+        logger: eventLogger,
+      });
+      eventLogger.info("Completed calendar event reconciliation");
     } catch (error) {
-      logger.error("Failed to reconcile calendar event", {
-        calendarEventId: event.id,
+      eventLogger.error("Failed to reconcile calendar event", {
         error,
       });
       captureException(error, { emailAccountId: emailAccount.id });
@@ -102,13 +153,18 @@ export async function reconcileAccount({
     return;
   }
 
+  logger.info("Starting release sweep for unseen meetings", {
+    seenEventCount: videoEvents.length,
+  });
   await releaseUnseenMeetings({
-    emailAccount,
+    emailAccountId: emailAccount.id,
+    bookedMeetings: emailAccount.meetings,
     seenEventIds: new Set(videoEvents.map((event) => event.id)),
     timeMin,
     timeMax,
     logger,
   });
+  logger.info("Completed release sweep for unseen meetings");
 }
 
 /**
@@ -273,6 +329,7 @@ async function findOrCreateRecording({
   try {
     claimed = await prisma.meetingRecording.create({
       data: {
+        emailAccountId,
         botProvider: DEFAULT_MEETING_BOT_PROVIDER,
         meetingUrl,
         normalizedMeetingUrl,
@@ -305,12 +362,21 @@ async function bookBot({
   const provider = createMeetingBotProvider(recording.botProvider, logger);
 
   let externalBotId: string;
+  logger.info("Starting meeting bot provider scheduling", {
+    recordingId: recording.id,
+    botProvider: recording.botProvider,
+    meetingStartTime: recording.meetingStartTime,
+  });
   try {
     ({ externalBotId } = await provider.scheduleBot({
       botName,
       meetingUrl: recording.meetingUrl,
       joinAt: recording.meetingStartTime,
     }));
+    logger.info("Completed meeting bot provider scheduling", {
+      recordingId: recording.id,
+      botProvider: recording.botProvider,
+    });
   } catch (error) {
     logger.error("Failed to schedule meeting bot", {
       recordingId: recording.id,
@@ -362,6 +428,7 @@ async function bookBot({
       // A null activeKey keeps it out of the winner's dedup slot.
       await prisma.meetingRecording.create({
         data: {
+          emailAccountId: recording.emailAccountId,
           botProvider: recording.botProvider,
           externalBotId,
           meetingUrl: recording.meetingUrl,
@@ -631,6 +698,47 @@ export async function releaseAutomaticAccountBookings({
   });
 }
 
+// Calendar APIs omit events after their scheduled end, so an ongoing call must
+// be cancellable from the account-scoped snapshot we already verified earlier.
+export async function releaseMeetingBooking({
+  emailAccountId,
+  calendarEventId,
+  logger,
+}: {
+  emailAccountId: string;
+  calendarEventId: string;
+  logger: Logger;
+}): Promise<boolean> {
+  const meeting = await prisma.meeting.findFirst({
+    where: {
+      emailAccountId,
+      calendarEventId,
+      recordingId: { not: null },
+      recording: { status: { in: CANCELLABLE_STATUSES } },
+    },
+    select: { id: true, recordingId: true },
+  });
+  if (!meeting?.recordingId) return false;
+
+  const updated = await prisma.meeting.updateMany({
+    where: {
+      id: meeting.id,
+      emailAccountId,
+      calendarEventId,
+      recordingId: meeting.recordingId,
+    },
+    data: { joinOverride: false },
+  });
+  if (updated.count === 0) return false;
+
+  await releaseMeeting({
+    meetingId: meeting.id,
+    recordingId: meeting.recordingId,
+    logger,
+  });
+  return true;
+}
+
 async function releaseAccountBookingsMatching({
   emailAccountId,
   automaticOnly,
@@ -689,10 +797,14 @@ async function releaseMeeting({
   if (!recordingId) return;
 
   // Only detach the recording we were asked about. `recordingId` is a snapshot,
-  // so a concurrent pass may already have linked a different one, and clearing
-  // unconditionally would drop that new booking on the floor.
+  // so a concurrent pass may already have linked a different one or completed
+  // the call, and clearing unconditionally would drop that recording.
   const detached = await prisma.meeting.updateMany({
-    where: { id: meetingId, recordingId },
+    where: {
+      id: meetingId,
+      recordingId,
+      recording: { status: { in: CANCELLABLE_STATUSES } },
+    },
     data: { recordingId: null },
   });
   if (detached.count === 0) return;
@@ -753,27 +865,27 @@ async function finishCancellation({
 // Events deleted from the calendar simply stop appearing in the fetch, so the
 // only way to notice them is to look for meetings we booked but did not see.
 async function releaseUnseenMeetings({
-  emailAccount,
+  emailAccountId,
+  bookedMeetings,
   seenEventIds,
   timeMin,
   timeMax,
   logger,
 }: {
-  emailAccount: RecorderAccount;
+  emailAccountId: string;
+  bookedMeetings: ReconcileAccount["meetings"];
   seenEventIds: Set<string>;
   timeMin: Date;
   timeMax: Date;
   logger: Logger;
 }): Promise<void> {
-  const booked = await prisma.meeting.findMany({
-    where: {
-      emailAccountId: emailAccount.id,
-      recordingId: { not: null },
-      startTime: { gte: timeMin, lte: timeMax },
-      recording: { status: { in: CANCELLABLE_STATUSES } },
-    },
-    select: { id: true, calendarEventId: true, recordingId: true },
-  });
+  // The snapshot was taken before this account's calendar fetch, so a meeting
+  // booked since then waits for the next pass rather than being released on
+  // an event list that may predate it. `releaseMeeting` re-checks the
+  // recording, so entries that changed since the snapshot are no-ops.
+  const booked = bookedMeetings.filter(
+    (meeting) => meeting.startTime >= timeMin && meeting.startTime <= timeMax,
+  );
 
   for (const meeting of booked) {
     if (seenEventIds.has(meeting.calendarEventId)) continue;
@@ -789,7 +901,7 @@ async function releaseUnseenMeetings({
         meetingId: meeting.id,
         error,
       });
-      captureException(error, { emailAccountId: emailAccount.id });
+      captureException(error, { emailAccountId });
     }
   }
 }

@@ -3,7 +3,7 @@ import {
   getErrorMessage,
   isGmailInsufficientPermissionsError,
   isInvalidGrantError,
-  isOutlookAccessDeniedError,
+  isOutlookMailboxUnavailableError,
 } from "@/utils/error";
 import type { Logger } from "@/utils/logger";
 import {
@@ -15,7 +15,8 @@ type ProviderIssueReason =
   | "invalid_grant"
   | "insufficient_permissions"
   | "policy_enforced"
-  | "mail_service_not_enabled";
+  | "mail_service_not_enabled"
+  | "mailbox_unavailable";
 
 type ProviderIssue = {
   reason: ProviderIssueReason;
@@ -27,12 +28,14 @@ export async function recordEmailAccountProviderIssue({
   error,
   logger,
   operation,
+  failedAccessToken,
 }: {
   emailAccountId: string;
   provider: "google" | "microsoft";
   error: unknown;
   logger: Logger;
   operation: string;
+  failedAccessToken?: string;
 }) {
   const issue = classifyEmailAccountProviderIssue({ error, provider });
   if (!issue) return;
@@ -54,11 +57,19 @@ export async function recordEmailAccountProviderIssue({
   if (!shouldRecord) return;
 
   try {
-    await cleanupInvalidTokens({
+    const result = await cleanupInvalidTokens({
       emailAccountId,
       reason: issue.reason,
+      failedAccessToken,
       logger,
     });
+    if (result?.status === "skipped") {
+      await releaseProviderIssueCleanupClaim({
+        emailAccountId,
+        reason: issue.reason,
+        logger,
+      });
+    }
   } catch (error) {
     logger.warn("Failed to clean up provider account issue", {
       error,
@@ -92,10 +103,6 @@ export function classifyEmailAccountProviderIssue({
     return { reason: "insufficient_permissions" };
   }
 
-  if (provider === "microsoft" && isOutlookAccessDeniedError(error)) {
-    return { reason: "insufficient_permissions" };
-  }
-
   if (
     provider === "google" &&
     (message?.includes("policy_enforced") ||
@@ -106,6 +113,10 @@ export function classifyEmailAccountProviderIssue({
 
   if (provider === "google" && message?.includes("Mail service not enabled")) {
     return { reason: "mail_service_not_enabled" };
+  }
+
+  if (provider === "microsoft" && isOutlookMailboxUnavailableError(error)) {
+    return { reason: "mailbox_unavailable" };
   }
 
   if (isInvalidGrantError(error) || message?.includes("No refresh token")) {

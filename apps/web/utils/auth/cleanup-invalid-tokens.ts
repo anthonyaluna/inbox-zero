@@ -1,6 +1,6 @@
 import prisma from "@/utils/prisma";
 import type { Logger } from "@/utils/logger";
-import { sendReconnectionEmail } from "@inboxzero/resend";
+import { sendReconnectionEmail } from "@inboxzero/transactional-email";
 import { env } from "@/env";
 import {
   addUserErrorMessage,
@@ -8,6 +8,7 @@ import {
   ErrorType,
 } from "@/utils/error-messages";
 import { createUnsubscribeToken } from "@/utils/unsubscribe";
+import { skipDraftCleanupForDisconnectedAccount } from "@/utils/ai/draft-cleanup";
 
 const clearedCredentials = {
   access_token: null,
@@ -21,21 +22,33 @@ const clearedCredentials = {
  * - invalid_grant: User revoked access or tokens expired
  * - insufficientPermissions: User hasn't granted all required scopes
  * - policy_enforced: Provider policy blocks access until user changes settings
- * - mail_service_not_enabled: Provider mailbox is unavailable for this account
+ * - mail_service_not_enabled: Gmail is disabled for this Google account
+ * - mailbox_unavailable: Outlook mailbox is inactive, deleted, or on-premise
  */
 export async function cleanupInvalidTokens({
   emailAccountId,
   reason,
+  failedAccessToken,
+  failedRefreshToken,
   logger,
 }: {
   emailAccountId: string;
+  failedAccessToken?: string | null;
+  failedRefreshToken?: string | null;
   reason:
     | "invalid_grant"
     | "insufficient_permissions"
     | "policy_enforced"
-    | "mail_service_not_enabled";
+    | "mail_service_not_enabled"
+    | "mailbox_unavailable";
   logger: Logger;
 }) {
+  if (failedAccessToken === undefined && failedRefreshToken === undefined) {
+    logger.info(
+      "Skipping credential cleanup without a failed credential snapshot",
+    );
+    return { status: "skipped" as const };
+  }
   logger.info("Cleaning up invalid tokens", { reason });
 
   const emailAccount = await prisma.emailAccount.findUnique({
@@ -53,6 +66,7 @@ export async function cleanupInvalidTokens({
       },
       account: {
         select: {
+          updatedAt: true,
           disconnectedAt: true,
           access_token: true,
           refresh_token: true,
@@ -64,10 +78,20 @@ export async function cleanupInvalidTokens({
 
   if (!emailAccount) {
     logger.warn("Email account not found");
-    return;
+    return { status: "skipped" as const };
   }
 
   const account = emailAccount.account;
+  if (
+    !account ||
+    (failedAccessToken !== undefined &&
+      account.access_token !== failedAccessToken) ||
+    (failedRefreshToken !== undefined &&
+      account.refresh_token !== failedRefreshToken)
+  ) {
+    logger.info("Skipping cleanup of superseded credentials");
+    return { status: "skipped" as const };
+  }
 
   if (account?.disconnectedAt) {
     const hasStaleCredentials =
@@ -75,7 +99,11 @@ export async function cleanupInvalidTokens({
 
     if (hasStaleCredentials) {
       await prisma.account.updateMany({
-        where: { id: emailAccount.accountId, disconnectedAt: { not: null } },
+        where: {
+          id: emailAccount.accountId,
+          updatedAt: account.updatedAt,
+          disconnectedAt: { not: null },
+        },
         data: clearedCredentials,
       });
     }
@@ -85,16 +113,23 @@ export async function cleanupInvalidTokens({
   }
 
   const updated = await prisma.account.updateMany({
-    where: { id: emailAccount.accountId, disconnectedAt: null },
+    where: {
+      id: emailAccount.accountId,
+      updatedAt: account.updatedAt,
+      disconnectedAt: null,
+    },
     data: { ...clearedCredentials, disconnectedAt: new Date() },
   });
 
   if (updated.count === 0) {
-    logger.info(
-      "Account already marked as disconnected (via concurrent update)",
-    );
-    return;
+    logger.info("Account changed before credential cleanup");
+    return { status: "skipped" as const };
   }
+
+  await skipDraftCleanupForDisconnectedAccount({
+    emailAccountId: emailAccount.id,
+    logger,
+  });
 
   const errorMessage = getAccountActionRequiredMessage(
     emailAccount.email,
@@ -182,7 +217,8 @@ function getAccountActionRequiredMessage(
     | "invalid_grant"
     | "insufficient_permissions"
     | "policy_enforced"
-    | "mail_service_not_enabled",
+    | "mail_service_not_enabled"
+    | "mailbox_unavailable",
 ) {
   switch (reason) {
     case "insufficient_permissions":
@@ -191,6 +227,8 @@ function getAccountActionRequiredMessage(
       return `The connection for ${email} is blocked by your Google account security policy. Please review your Google security settings and reconnect your account to resume automation.`;
     case "mail_service_not_enabled":
       return `Gmail is not enabled for ${email}. Please enable Gmail for this account and reconnect it to resume automation.`;
+    case "mailbox_unavailable":
+      return `The mailbox for ${email} can't be reached. It may be inactive, unlicensed, or hosted on-premise. Please fix the mailbox in Microsoft 365 and reconnect it to resume automation.`;
     default:
       return `The connection for ${email} was disconnected. Please reconnect your account to resume automation.`;
   }

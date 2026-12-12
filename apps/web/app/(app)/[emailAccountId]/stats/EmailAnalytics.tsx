@@ -1,13 +1,14 @@
 "use client";
 
 import useSWR from "swr";
+import { useLingui } from "@lingui/react/macro";
 import type { DateRange } from "react-day-picker";
 import type { RecipientsResponse } from "@/app/api/user/stats/recipients/route";
 import type { SendersResponse } from "@/app/api/user/stats/senders/route";
 import { LoadingContent } from "@/components/LoadingContent";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getDateRangeParams } from "@/app/(app)/[emailAccountId]/stats/params";
-import { createSearchParams, getGmailSearchUrl } from "@/utils/url";
+import { createSearchParams, getEmailSearchUrl } from "@/utils/url";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { BarListCard } from "@/app/(app)/[emailAccountId]/stats/BarListCard";
 import { Mail, Send } from "lucide-react";
@@ -16,7 +17,8 @@ export function EmailAnalytics(props: {
   dateRange?: DateRange | undefined;
   refreshInterval: number;
 }) {
-  const { userEmail } = useAccount();
+  const { t } = useLingui();
+  const { provider, userEmail } = useAccount();
 
   const params = getDateRangeParams(props.dateRange);
 
@@ -41,7 +43,15 @@ export function EmailAnalytics(props: {
   function formatEmailItem(item: { name: string; value: number }) {
     return {
       ...item,
-      href: getGmailSearchUrl(item.name, userEmail),
+      href: getEmailSearchUrl(item.name, userEmail, provider),
+      target: "_blank",
+    };
+  }
+
+  function formatRecipientItem(item: { name: string; value: number }) {
+    return {
+      ...item,
+      href: getEmailSearchUrl(item.name, userEmail, provider, "to"),
       target: "_blank",
     };
   }
@@ -58,16 +68,16 @@ export function EmailAnalytics(props: {
             icon={
               <Mail className="size-4 text-neutral-500 translate-y-[-0.5px]" />
             }
-            title="Received"
+            title={t`Received`}
             tabs={[
               {
                 id: "emailAddress",
-                label: "Email address",
+                label: t`Email address`,
                 data: data.mostActiveSenderEmails.map(formatEmailItem),
               },
               {
                 id: "domain",
-                label: "Domain",
+                label: t`Domain`,
                 data: data.mostActiveSenderDomains.map(formatEmailItem),
               },
             ]}
@@ -82,14 +92,14 @@ export function EmailAnalytics(props: {
         {dataRecipients && (
           <BarListCard
             icon={<Send className="size-4 text-neutral-500" />}
-            title="Sent"
+            title={t`Sent`}
             tabs={[
               {
                 id: "emailAddress",
-                label: "Email address",
+                label: t`Email address`,
                 data:
                   dataRecipients.mostActiveRecipientEmails.map(
-                    formatEmailItem,
+                    formatRecipientItem,
                   ) || [],
               },
             ]}

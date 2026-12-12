@@ -5,7 +5,9 @@ import Link from "next/link";
 import { usePostHog } from "posthog-js/react";
 import type { PostHog } from "posthog-js";
 import { Label, Radio, RadioGroup } from "@headlessui/react";
-import { usePricingFrequencyDefault } from "@/hooks/useFeatureFlags";
+import type { MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { Sparkle } from "@/components/new-landing/icons/Sparkle";
 import { Zap } from "@/components/new-landing/icons/Zap";
 import { Check } from "@/components/new-landing/icons/Check";
@@ -23,21 +25,27 @@ import {
   Paragraph,
   SectionHeading,
   SectionSubtitle,
-  Subheading,
 } from "@/components/new-landing/common/Typography";
 import {
   Badge,
   type BadgeVariant,
 } from "@/components/new-landing/common/Badge";
 import { Chat } from "@/components/new-landing/icons/Chat";
-import { type Tier, tiers } from "@/app/(app)/premium/config";
+import {
+  formatPrice,
+  getExtraAccountPrice,
+  INCLUDED_EMAIL_ACCOUNTS_PER_PERSON,
+  type Tier,
+  tiers,
+} from "@/app/(app)/premium/config";
+import { TIER_MESSAGES } from "@/app/(app)/premium/config-messages";
 import { Briefcase } from "@/components/new-landing/icons/Briefcase";
 import { landingPageAnalytics } from "@/hooks/useAnalytics";
 import { cn } from "@/utils";
 
 type PricingTier = Tier & {
   badges?: {
-    message: string;
+    message: MessageDescriptor;
     variant?: BadgeVariant;
     annualOnly?: boolean;
   }[];
@@ -54,7 +62,7 @@ type PricingTier = Tier & {
 const pricingTiers: PricingTier[] = [
   {
     ...tiers[0],
-    badges: [{ message: "Save 10%", annualOnly: true }],
+    badges: [annualSavingsBadge(tiers[0])],
     button: {
       variant: "secondary-two",
       content: "Try free for 7 days",
@@ -65,8 +73,8 @@ const pricingTiers: PricingTier[] = [
   {
     ...tiers[1],
     badges: [
-      { message: "Save 20%", annualOnly: true },
-      { message: "Popular", variant: "green" },
+      annualSavingsBadge(tiers[1]),
+      { message: msg`Popular`, variant: "green" },
     ],
     button: {
       content: "Try free for 7 days",
@@ -76,7 +84,7 @@ const pricingTiers: PricingTier[] = [
   },
   {
     ...tiers[2],
-    badges: [{ message: "Save 16%", annualOnly: true }],
+    badges: [annualSavingsBadge(tiers[2])],
     button: {
       variant: "secondary-two",
       content: "Try free for 7 days",
@@ -86,29 +94,51 @@ const pricingTiers: PricingTier[] = [
   },
 ];
 
-const frequencies = ["annually", "monthly"];
+const frequencies = ["annually", "monthly"] as const;
+type PricingFrequency = (typeof frequencies)[number];
+
+const frequencyLabels: Record<PricingFrequency, MessageDescriptor> = {
+  annually: msg`Annually`,
+  monthly: msg`Monthly`,
+};
 
 export function Pricing() {
-  const defaultFrequency =
-    usePricingFrequencyDefault() === "annually" ? "annually" : "monthly";
-  const [chosenFrequency, setFrequency] = useState<string | null>(null);
+  const defaultFrequency: PricingFrequency = "annually";
+  const [chosenFrequency, setFrequency] = useState<PricingFrequency | null>(
+    null,
+  );
   const frequency = chosenFrequency ?? defaultFrequency;
   const posthog = usePostHog();
+  const { i18n } = useLingui();
 
   return (
     <Section id="pricing">
-      <SectionHeading>Try for free, affordable paid plans</SectionHeading>
-      <SectionSubtitle>No hidden fees. Cancel anytime.</SectionSubtitle>
+      <SectionHeading>
+        <Trans>Try for free, affordable paid plans</Trans>
+      </SectionHeading>
+      <SectionSubtitle>
+        <Trans>No hidden fees. Cancel anytime.</Trans>
+      </SectionSubtitle>
       <SectionContent
         noMarginTop
         className="mt-6 flex flex-col items-center justify-center"
       >
         <RadioGroup
           value={frequency}
-          onChange={setFrequency}
+          onChange={(nextFrequency: PricingFrequency) => {
+            posthog.capture("pricing_frequency_changed", {
+              source: "landing_page",
+              previousFrequency: frequency,
+              frequency: nextFrequency,
+              defaultFrequency,
+            });
+            setFrequency(nextFrequency);
+          }}
           className="w-fit rounded-full p-1.5 text-xs font-semibold leading-5 ring-1 ring-inset ring-gray-200 mb-6 shadow-[0_0_7px_0_rgba(0,0,0,0.0.07)]"
         >
-          <Label className="sr-only">Payment frequency</Label>
+          <Label className="sr-only">
+            <Trans>Payment frequency</Trans>
+          </Label>
           {frequencies.map((value) => (
             <Radio
               key={value}
@@ -120,17 +150,19 @@ export function Pricing() {
                 )
               }
             >
-              <span>{value.charAt(0).toUpperCase() + value.slice(1)}</span>
+              <span>{i18n._(frequencyLabels[value])}</span>
             </Radio>
           ))}
         </RadioGroup>
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="grid w-full grid-cols-1 lg:grid-cols-3 gap-6">
           {pricingTiers.map((tier, index) => (
             <CardWrapper key={tier.name}>
               <PricingCard
                 tier={tier}
                 tierIndex={index}
-                isAnnual={frequency === "annually"}
+                frequency={frequency}
+                defaultFrequency={defaultFrequency}
+                frequencySource={chosenFrequency ? "user_selected" : "default"}
                 posthog={posthog}
               />
             </CardWrapper>
@@ -146,26 +178,32 @@ export function Pricing() {
                 <div>
                   <h3 className="font-title text-lg">Enterprise</h3>
                   <Paragraph size="sm" className="mt-1">
-                    Need SSO, SCIM, on-premise deployment, or a dedicated
-                    account manager?
+                    <Trans>
+                      Need SSO, SCIM, on-premise deployment, or a dedicated
+                      account manager?
+                    </Trans>
                   </Paragraph>
                 </div>
               </div>
               <Button variant="secondary-two" size="lg" asChild>
                 <Link
-                  href="https://go.getinboxzero.com/sales"
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  href="https://www.getinboxzero.com/sales"
                   onClick={() =>
-                    landingPageAnalytics.pricingCtaClicked(
-                      posthog,
-                      "Enterprise",
-                      "Speak to sales",
-                    )
+                    landingPageAnalytics.pricingCtaClicked(posthog, {
+                      tier: "Enterprise",
+                      cta: "Speak to sales",
+                      frequency,
+                      defaultFrequency,
+                      frequencySource: chosenFrequency
+                        ? "user_selected"
+                        : "default",
+                    })
                   }
                 >
                   <Chat />
-                  <span className="relative z-10">Speak to sales</span>
+                  <span className="relative z-10">
+                    <Trans>Speak to sales</Trans>
+                  </span>
                 </Link>
               </Button>
             </CardContent>
@@ -177,21 +215,40 @@ export function Pricing() {
 }
 
 interface PricingCardProps {
-  isAnnual: boolean;
+  defaultFrequency: PricingFrequency;
+  frequency: PricingFrequency;
+  frequencySource: "default" | "user_selected";
   posthog: PostHog;
   tier: PricingTier;
   tierIndex: number;
 }
 
-function PricingCard({ tier, tierIndex, isAnnual, posthog }: PricingCardProps) {
-  const { name, description, features } = tier;
+function PricingCard({
+  tier,
+  tierIndex,
+  frequency,
+  defaultFrequency,
+  frequencySource,
+  posthog,
+}: PricingCardProps) {
+  const { i18n } = useLingui();
+  const { name, features } = tier;
+  const tierMessages = TIER_MESSAGES[name];
+  const isAnnual = frequency === "annually";
   const price = isAnnual ? tier.price.annually : tier.price.monthly;
+  const extraAccountPrice = formatPrice(getExtraAccountPrice(price));
   const isFirstTier = !tierIndex;
+  const featureText = (text: string) => {
+    const message = tierMessages?.features[text]?.text;
+    return message ? i18n._(message) : text;
+  };
 
   return (
     <Card
       title={name}
-      description={description}
+      description={
+        tierMessages ? i18n._(tierMessages.description) : tier.description
+      }
       icon={tier.icon}
       variant="extra-rounding"
       addon={
@@ -199,8 +256,8 @@ function PricingCard({ tier, tierIndex, isAnnual, posthog }: PricingCardProps) {
           {tier.badges
             ?.filter(({ annualOnly }) => !annualOnly || isAnnual)
             .map((badge) => (
-              <Badge key={badge.message} variant={badge.variant}>
-                {badge.message}
+              <Badge key={badge.message.id} variant={badge.variant}>
+                {i18n._(badge.message)}
               </Badge>
             ))}
         </div>
@@ -212,30 +269,55 @@ function PricingCard({ tier, tierIndex, isAnnual, posthog }: PricingCardProps) {
           <div className="flex gap-2 items-end">
             {price ? (
               <>
-                <Subheading>${price}</Subheading>
+                <div className="font-title text-[#242424] text-[1.7rem] md:text-[2.5rem] leading-tight">
+                  {formatPrice(price)}
+                </div>
                 <Paragraph size="xs" color="light" className="-translate-y-1">
-                  /user /month
+                  <Trans>/user /month</Trans>
                 </Paragraph>
               </>
             ) : (
-              <Subheading>Contact us</Subheading>
+              <div className="font-title text-[#242424] text-[1.7rem] md:text-[2.5rem] leading-tight">
+                <Trans>Contact us</Trans>
+              </div>
             )}
           </div>
+          {!!price && (
+            <Paragraph size="xs" color="light" className="-mt-4">
+              {isAnnual ? (
+                <Plural
+                  value={INCLUDED_EMAIL_ACCOUNTS_PER_PERSON}
+                  one={`# email account included, then ${extraAccountPrice}/mo each, billed annually`}
+                  other={`# email accounts included, then ${extraAccountPrice}/mo each, billed annually`}
+                />
+              ) : (
+                <Plural
+                  value={INCLUDED_EMAIL_ACCOUNTS_PER_PERSON}
+                  one={`# email account included, then ${extraAccountPrice}/mo each`}
+                  other={`# email accounts included, then ${extraAccountPrice}/mo each`}
+                />
+              )}
+            </Paragraph>
+          )}
           <Button auto size="lg" variant={tier.button.variant} asChild>
             <Link
               href={tier.button.href}
               target={tier.button.target}
               onClick={() =>
-                landingPageAnalytics.pricingCtaClicked(
-                  posthog,
-                  tier.name,
-                  tier.button.content,
-                )
+                landingPageAnalytics.pricingCtaClicked(posthog, {
+                  tier: tier.name,
+                  cta: tier.button.content,
+                  frequency,
+                  defaultFrequency,
+                  frequencySource,
+                })
               }
             >
               {tier.button.icon}
               {/* z-10 keeps text above gradient background on hover to prevent color shift */}
-              <span className="relative z-10">{tier.button.content}</span>
+              <span className="relative z-10">
+                {tierMessages ? i18n._(tierMessages.cta) : tier.button.content}
+              </span>
             </Link>
           </Button>
         </div>
@@ -243,7 +325,7 @@ function PricingCard({ tier, tierIndex, isAnnual, posthog }: PricingCardProps) {
       <CardContent className="border-t border-[#E7E7E780]">
         {isFirstTier ? null : (
           <Paragraph size="sm" className="font-medium mb-4">
-            {tier.features[0].text}
+            {featureText(tier.features[0].text)}
           </Paragraph>
         )}
         <ul className="space-y-3">
@@ -257,11 +339,19 @@ function PricingCard({ tier, tierIndex, isAnnual, posthog }: PricingCardProps) {
                 <div className="text-blue-500">
                   <Check />
                 </div>
-                {feature.text}
+                {featureText(feature.text)}
               </li>
             ))}
         </ul>
       </CardContent>
     </Card>
   );
+}
+
+function annualSavingsBadge(tier: Tier) {
+  const percent = Math.round(tier.discount.annually);
+  return {
+    message: msg`Save ${percent}%`,
+    annualOnly: true,
+  };
 }

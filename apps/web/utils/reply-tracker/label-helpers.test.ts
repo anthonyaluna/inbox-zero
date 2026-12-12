@@ -1,8 +1,23 @@
 import { describe, expect, test, vi, beforeEach, afterEach } from "vitest";
-import { applyThreadStatusLabel } from "./label-helpers";
+import {
+  applyThreadStatusLabel,
+  removeConflictingThreadStatusLabels,
+} from "./label-helpers";
 import type { EmailProvider } from "@/utils/email/types";
 import prisma from "@/utils/__mocks__/prisma";
 import { createTestLogger } from "@/__tests__/helpers";
+
+vi.mock("@/env", async (importActual) => {
+  const actual = await importActual<typeof import("@/env")>();
+  return {
+    ...actual,
+    env: {
+      ...actual.env,
+      AXIOM_TOKEN: undefined,
+      NEXT_PUBLIC_LOG_SCOPES: undefined,
+    },
+  };
+});
 
 const logger = createTestLogger();
 
@@ -33,6 +48,7 @@ describe("applyThreadStatusLabel", () => {
         { id: "label-fyi", name: "FYI", type: "user" },
         { id: "label-actioned", name: "Actioned", type: "user" },
       ]),
+      getMessage: vi.fn().mockResolvedValue({ id: messageId }),
       getLabelById: vi.fn().mockResolvedValue(null),
       getLabelByName: vi.fn().mockResolvedValue(null),
       createLabel: vi.fn().mockImplementation(async (name: string) => ({
@@ -230,6 +246,93 @@ describe("applyThreadStatusLabel", () => {
     );
   });
 
+  test.each([
+    ["confirmed missing message", "missing", false],
+    ["message still exists", "exists", true],
+    ["failed message verification", "unavailable", true],
+  ])("handles a missing-entity label error with %s", async (_name, state, logsError) => {
+    const error = Object.assign(new Error("Requested entity was not found."), {
+      code: 404,
+    });
+    vi.mocked(mockProvider.labelMessage).mockRejectedValueOnce(error);
+    if (state === "missing") {
+      vi.mocked(mockProvider.getMessage).mockRejectedValueOnce(error);
+    } else if (state === "unavailable") {
+      vi.mocked(mockProvider.getMessage).mockRejectedValueOnce(
+        new Error("Message lookup unavailable"),
+      );
+    }
+
+    await applyThreadStatusLabel({
+      emailAccountId,
+      threadId,
+      messageId,
+      systemType: "TO_REPLY",
+      provider: mockProvider,
+      logger,
+    });
+
+    expect(mockProvider.getMessage).toHaveBeenCalledWith(messageId);
+    if (logsError) {
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Failed to apply thread status label"),
+      );
+    } else {
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "Message no longer exists, skipping thread status label",
+        ),
+      );
+    }
+    expect(logSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining("Thread status label applied successfully"),
+    );
+  });
+
+  test("does not treat unrelated 404s as missing messages", async () => {
+    vi.mocked(mockProvider.labelMessage).mockRejectedValueOnce(
+      Object.assign(new Error("Label configuration not found"), { code: 404 }),
+    );
+
+    await applyThreadStatusLabel({
+      emailAccountId,
+      threadId,
+      messageId,
+      systemType: "TO_REPLY",
+      provider: mockProvider,
+      logger,
+    });
+
+    expect(mockProvider.getMessage).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to apply thread status label"),
+    );
+  });
+
+  test("propagates missing-entity errors from label creation", async () => {
+    vi.mocked(prisma.rule.findMany).mockResolvedValue([]);
+    vi.mocked(mockProvider.getLabels).mockResolvedValue([]);
+    const error = Object.assign(new Error("Requested entity was not found."), {
+      code: 404,
+    });
+    vi.mocked(mockProvider.createLabel).mockRejectedValueOnce(error);
+
+    await expect(
+      applyThreadStatusLabel({
+        emailAccountId,
+        threadId,
+        messageId,
+        systemType: "TO_REPLY",
+        provider: mockProvider,
+        logger,
+      }),
+    ).rejects.toBe(error);
+
+    expect(mockProvider.getMessage).not.toHaveBeenCalled();
+    expect(mockProvider.labelMessage).not.toHaveBeenCalled();
+  });
+
   test("uses provider label when label ID not in database", async () => {
     // Mock prisma to return rules without one label
     vi.mocked(prisma.rule.findMany).mockResolvedValue([
@@ -418,14 +521,19 @@ describe("applyThreadStatusLabel", () => {
     expect(mockProvider.labelMessage).not.toHaveBeenCalled();
   });
 
-  test("executes remove and add operations in parallel", async () => {
-    const removePromise = vi.fn().mockResolvedValue(undefined);
-    const labelPromise = vi.fn().mockResolvedValue({});
-
-    vi.mocked(mockProvider.removeThreadLabels).mockImplementation(
-      removePromise,
-    );
-    vi.mocked(mockProvider.labelMessage).mockImplementation(labelPromise);
+  test("finishes removing conflicting labels before adding the target label", async () => {
+    // Outlook rewrites a message's full category list, so overlapping writes
+    // to the same message conflict or drop each other's changes.
+    const calls: string[] = [];
+    vi.mocked(mockProvider.removeThreadLabels).mockImplementation(async () => {
+      calls.push("remove:start");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      calls.push("remove:end");
+    });
+    vi.mocked(mockProvider.labelMessage).mockImplementation(async () => {
+      calls.push("add");
+      return {};
+    });
 
     await applyThreadStatusLabel({
       emailAccountId,
@@ -436,9 +544,7 @@ describe("applyThreadStatusLabel", () => {
       logger,
     });
 
-    // Both operations should have been called
-    expect(removePromise).toHaveBeenCalled();
-    expect(labelPromise).toHaveBeenCalled();
+    expect(calls).toEqual(["remove:start", "remove:end", "add"]);
   });
 
   test("removes exactly 3 labels (all except target)", async () => {
@@ -455,5 +561,27 @@ describe("applyThreadStatusLabel", () => {
 
     // Should remove exactly 3 labels (all 4 conversation statuses minus the target)
     expect(removeCall[1]).toHaveLength(3);
+  });
+
+  describe("removeConflictingThreadStatusLabels", () => {
+    test("removes every status label when no status is kept", async () => {
+      await removeConflictingThreadStatusLabels({
+        emailAccountId,
+        threadId,
+        systemType: null,
+        provider: mockProvider,
+        logger,
+      });
+
+      const removeCall = vi.mocked(mockProvider.removeThreadLabels).mock
+        .calls[0];
+      expect(removeCall[0]).toBe(threadId);
+      expect([...removeCall[1]].sort()).toEqual([
+        "label-actioned",
+        "label-awaiting-reply",
+        "label-fyi",
+        "label-to-reply",
+      ]);
+    });
   });
 });

@@ -9,6 +9,7 @@ import {
 import { getRuleLabel } from "@/utils/rule/consts";
 import { labelMessageAndSync } from "@/utils/label.server";
 import { logReplyTrackerError } from "./error-logging";
+import { isThreadNotFoundError } from "@/utils/email/thread-not-found";
 
 export type LabelIds = Record<
   ConversationStatus,
@@ -29,7 +30,8 @@ export async function removeConflictingThreadStatusLabels({
 }: {
   emailAccountId: string;
   threadId: string;
-  systemType: ConversationStatus;
+  // The status label to keep; null removes every status label.
+  systemType: ConversationStatus | null;
   provider: EmailProvider;
   dbLabels?: LabelIds;
   providerLabels?: EmailLabel[];
@@ -177,6 +179,16 @@ export async function applyThreadStatusLabel({
       });
       return true;
     } catch (error) {
+      // A missing entity can also be a stale label; verify the message before
+      // treating this as an expected deletion race.
+      if (
+        isThreadNotFoundError(error) &&
+        (await isMessageMissing(provider, messageId))
+      ) {
+        logger.warn("Message no longer exists, skipping thread status label");
+        return false;
+      }
+
       await logReplyTrackerError({
         logger,
         emailAccountId,
@@ -193,18 +205,18 @@ export async function applyThreadStatusLabel({
     }
   };
 
-  const [removedConflicts, addedTargetLabel] = await Promise.all([
-    removeConflictingThreadStatusLabels({
-      emailAccountId,
-      threadId,
-      systemType,
-      provider,
-      dbLabels,
-      providerLabels,
-      logger,
-    }),
-    addLabel(),
-  ]);
+  // Sequential: Outlook rewrites the whole category list per message, so
+  // overlapping writes to the same message conflict or lose a change.
+  const removedConflicts = await removeConflictingThreadStatusLabels({
+    emailAccountId,
+    threadId,
+    systemType,
+    provider,
+    dbLabels,
+    providerLabels,
+    logger,
+  });
+  const addedTargetLabel = await addLabel();
 
   if (!removedConflicts || !addedTargetLabel) {
     logger.warn("Thread status label application completed with errors", {
@@ -270,4 +282,13 @@ async function fetchThreadStatusLabels({
     dbLabels ?? getLabelsFromDb(emailAccountId),
     providerLabels ?? provider.getLabels({ includeHidden: true }),
   ]);
+}
+
+async function isMessageMissing(provider: EmailProvider, messageId: string) {
+  try {
+    await provider.getMessage(messageId);
+    return false;
+  } catch (error) {
+    return isThreadNotFoundError(error);
+  }
 }

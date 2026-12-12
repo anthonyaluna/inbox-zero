@@ -5,6 +5,9 @@ import type {
   UseFormWatch,
 } from "react-hook-form";
 import { useWatch } from "react-hook-form";
+import type { I18n } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { ActionType } from "@/generated/prisma/enums";
 import { Input } from "@/components/Input";
 import { Card } from "@/components/ui/card";
@@ -21,18 +24,12 @@ import { RuleStep } from "@/app/(app)/[emailAccountId]/assistant/RuleStep";
 import { DelayInputControls } from "@/components/DelayInputControls";
 import { canActionBeDelayed } from "@/utils/delayed-actions";
 import { ACTION_TYPE_LABELS, getActionIcon } from "@/utils/action-display";
-import { ORGANIZATION_RULE_ACTION_TYPES } from "@/utils/organizations/rule-action-types";
+import { getAvailableOrganizationRuleActionTypes } from "@/utils/organizations/rule-action-types";
 import {
   EMPTY_ORG_ACTION,
   type OrgRuleFormValues,
   type OrgActionFormValue,
 } from "./orgRuleForm";
-
-const ACTION_TYPE_OPTIONS = ORGANIZATION_RULE_ACTION_TYPES.map((value) => ({
-  value,
-  label: ACTION_TYPE_LABELS[value],
-  icon: getActionIcon(value),
-}));
 
 export function OrgActionSteps({
   fields,
@@ -43,7 +40,7 @@ export function OrgActionSteps({
   append,
   remove,
 }: {
-  fields: Array<{ id: string }>;
+  fields: Array<{ fieldId: string }>;
   register: UseFormRegister<OrgRuleFormValues>;
   control: Control<OrgRuleFormValues>;
   watch: UseFormWatch<OrgRuleFormValues>;
@@ -51,18 +48,20 @@ export function OrgActionSteps({
   append: (action: OrgActionFormValue) => void;
   remove: (index: number) => void;
 }) {
+  const { t } = useLingui();
   const actions = useWatch({ control, name: "actions" }) ?? [];
 
   return (
     <RuleSteps
       onAdd={() => append(EMPTY_ORG_ACTION)}
-      addButtonLabel="Add Action"
+      addButtonLabel={t`Add Action`}
       addButtonDisabled={false}
     >
       {fields.map((field, index) => (
         <OrgActionCard
-          key={field.id}
+          key={field.fieldId}
           index={index}
+          id={actions[index]?.id}
           type={actions[index]?.type ?? ActionType.LABEL}
           register={register}
           watch={watch}
@@ -76,6 +75,7 @@ export function OrgActionSteps({
 
 function OrgActionCard({
   index,
+  id,
   type,
   register,
   watch,
@@ -83,13 +83,22 @@ function OrgActionCard({
   onRemove,
 }: {
   index: number;
+  id?: string;
   type: ActionType;
   register: UseFormRegister<OrgRuleFormValues>;
   watch: UseFormWatch<OrgRuleFormValues>;
   setValue: UseFormSetValue<OrgRuleFormValues>;
   onRemove: () => void;
 }) {
-  const selectedOption = ACTION_TYPE_OPTIONS.find(
+  const { t, i18n } = useLingui();
+  const actionTypeOptions = getAvailableOrganizationRuleActionTypes(
+    id ? type : undefined,
+  ).map((value) => ({
+    value,
+    label: i18n._(ACTION_TYPE_LABELS[value]),
+    icon: getActionIcon(value),
+  }));
+  const selectedOption = actionTypeOptions.find(
     (option) => option.value === type,
   );
   const SelectedIcon = selectedOption?.icon;
@@ -113,12 +122,12 @@ function OrgActionCard({
                 <span>{selectedOption.label}</span>
               </div>
             ) : (
-              <SelectValue placeholder="Select action" />
+              <SelectValue placeholder={t`Select action`} />
             )}
           </SelectTrigger>
         </FormControl>
         <SelectContent>
-          {ACTION_TYPE_OPTIONS.map((option) => {
+          {actionTypeOptions.map((option) => {
             const Icon = option.icon;
             return (
               <SelectItem key={option.value} value={option.value}>
@@ -134,10 +143,12 @@ function OrgActionCard({
     </FormItem>
   );
 
-  const actionFields = renderOrgActionFields({ index, type, register });
+  const actionFields = renderOrgActionFields({ index, type, register, i18n });
   const delayControls = delayEnabled ? (
     <div className="flex items-center space-x-2">
-      <span className="text-muted-foreground">after</span>
+      <span className="text-muted-foreground">
+        <Trans>after</Trans>
+      </span>
       <DelayInputControls
         name={`org-delay-${index}`}
         value={delayValue}
@@ -161,7 +172,7 @@ function OrgActionCard({
   return (
     <RuleStep
       onRemove={onRemove}
-      removeAriaLabel="Remove action"
+      removeAriaLabel={t`Remove action`}
       leftContent={leftContent}
       rightContent={rightContent}
       onAddDelay={
@@ -189,10 +200,12 @@ function renderOrgActionFields({
   index,
   type,
   register,
+  i18n,
 }: {
   index: number;
   type: ActionType;
   register: UseFormRegister<OrgRuleFormValues>;
+  i18n: I18n;
 }) {
   const isSend = type === ActionType.SEND_EMAIL;
   const isReply = type === ActionType.REPLY;
@@ -207,9 +220,9 @@ function renderOrgActionFields({
         key="label"
         type="text"
         name={`actions.${index}.label`}
-        label="Label name"
+        label={i18n._(msg`Label name`)}
         registerProps={register(`actions.${index}.label`)}
-        placeholder="e.g. Invoices"
+        placeholder={i18n._(msg`e.g. Invoices`)}
       />,
     );
   }
@@ -220,7 +233,7 @@ function renderOrgActionFields({
         key="folderName"
         type="text"
         name={`actions.${index}.folderName`}
-        label="Folder name"
+        label={i18n._(msg`Folder name`)}
         registerProps={register(`actions.${index}.folderName`)}
       />,
     );
@@ -232,7 +245,7 @@ function renderOrgActionFields({
         key="url"
         type="text"
         name={`actions.${index}.url`}
-        label="Webhook URL"
+        label={i18n._(msg`Webhook URL`)}
         registerProps={register(`actions.${index}.url`)}
       />,
     );
@@ -244,7 +257,7 @@ function renderOrgActionFields({
         key="to"
         type="text"
         name={`actions.${index}.to`}
-        label={isForward ? "Forward to" : "To"}
+        label={isForward ? i18n._(msg`Forward to`) : i18n._(msg`To`)}
         registerProps={register(`actions.${index}.to`)}
       />,
     );
@@ -256,7 +269,7 @@ function renderOrgActionFields({
         key="subject"
         type="text"
         name={`actions.${index}.subject`}
-        label="Subject"
+        label={i18n._(msg`Subject`)}
         registerProps={register(`actions.${index}.subject`)}
       />,
     );
@@ -273,8 +286,8 @@ function renderOrgActionFields({
         name={`actions.${index}.content`}
         label={
           type === ActionType.DRAFT_EMAIL
-            ? "Draft content (optional)"
-            : "Content"
+            ? i18n._(msg`Draft content (optional)`)
+            : i18n._(msg`Content`)
         }
         registerProps={register(`actions.${index}.content`)}
       />,
@@ -287,13 +300,13 @@ function renderOrgActionFields({
         <Input
           type="text"
           name={`actions.${index}.cc`}
-          label="CC (optional)"
+          label={i18n._(msg`CC (optional)`)}
           registerProps={register(`actions.${index}.cc`)}
         />
         <Input
           type="text"
           name={`actions.${index}.bcc`}
-          label="BCC (optional)"
+          label={i18n._(msg`BCC (optional)`)}
           registerProps={register(`actions.${index}.bcc`)}
         />
       </div>,

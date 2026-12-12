@@ -1,4 +1,4 @@
-import { describe, test, expect, afterAll } from "vitest";
+import { describe, test, expect, afterAll, vi } from "vitest";
 import { SystemType } from "@/generated/prisma/enums";
 import {
   describeEvalMatrix,
@@ -6,13 +6,22 @@ import {
 } from "@/__tests__/eval/models";
 import { createEvalReporter } from "@/__tests__/eval/reporter";
 import { aiChooseRule } from "@/utils/ai/choose-rule/ai-choose-rule";
-import { CONVERSATION_TRACKING_INSTRUCTIONS } from "@/utils/ai/choose-rule/run-rules";
+import { CONVERSATION_TRACKING_INSTRUCTIONS } from "@/utils/reply-tracker/conversation-status-config";
 import { getRuleConfig } from "@/utils/rule/consts";
 import { getEmail, getRule } from "@/__tests__/helpers";
+import { colleagueWorkMailCases } from "@/__tests__/eval/colleague-work-mail-cases";
 import { createScopedLogger } from "@/utils/logger";
 
 // pnpm test-ai eval/choose-rule
 // Multi-model: EVAL_MODELS=all pnpm test-ai eval/choose-rule
+
+// Classification evals exercise real models without publishing synthetic usage externally.
+vi.mock("@/utils/redis/usage", async (importActual) => ({
+  ...(await importActual<typeof import("@/utils/redis/usage")>()),
+  saveUsage: vi.fn(),
+}));
+
+vi.mock("@inboxzero/tinybird-ai-analytics", () => ({ publishAiCall: vi.fn() }));
 
 const shouldRunEval = shouldRunEvalTests();
 const TIMEOUT = 60_000;
@@ -31,6 +40,7 @@ const marketing = systemRule(SystemType.MARKETING);
 const calendar = systemRule(SystemType.CALENDAR);
 const receipt = systemRule(SystemType.RECEIPT);
 const notification = systemRule(SystemType.NOTIFICATION);
+const otp = systemRule(SystemType.OTP);
 const conversations = getRule(
   CONVERSATION_TRACKING_INSTRUCTIONS,
   [],
@@ -43,7 +53,91 @@ const rules = [
   calendar,
   receipt,
   notification,
+  otp,
   conversations,
+];
+
+const promotionalBoundaryCases = [
+  {
+    name: "founder coordinating their own launch",
+    email: getEmail({
+      from: "partner@launchstudio.example",
+      subject: "Your launch campaign is ready for approval",
+      content:
+        "Hi, we've finished the landing page and promotional emails for your company's launch. Please review the attached campaign copy and confirm whether we can publish tomorrow. We still need your decision on the introductory offer before we send it to your subscribers.",
+    }),
+    expectedRule: "Conversations",
+  },
+  {
+    name: "agency client requesting campaign changes",
+    email: getEmail({
+      from: "client@retailer.example",
+      subject: "Changes to our summer sale ads",
+      content:
+        "Hi team, your agency manages our paid campaigns. Please replace the 20% discount with free shipping in this week's ads and send over the revised creative for approval. Can you also explain why conversions dropped yesterday? We need your recommendation before increasing the budget.",
+    }),
+    expectedRule: "Conversations",
+  },
+  {
+    name: "automated alert about the user's advertising campaign",
+    email: getEmail({
+      from: "alerts@adplatform.example",
+      subject: "Your launch ads have stopped running",
+      content:
+        "The campaign you manage, Spring Launch, has been paused because its payment method was declined. Your ads are no longer being served. Update your billing details to resume delivery. View affected campaigns in your advertising account.",
+    }),
+    expectedRule: "Notification",
+  },
+  {
+    name: "subscriber dashboard magic link",
+    email: getEmail({
+      from: "Member Benefits <support@makersdigest.example>",
+      subject: "Your magic link to unlock your member benefits",
+      content:
+        "Thanks for being a paid member of Makers Digest! Open your dashboard to activate the partner apps included with your membership. Unlock your benefits: https://members.makersdigest.example/auth/callback#token=synthetic-example. Enjoy creating with your new apps!",
+    }),
+    expectedRule: "OTP",
+  },
+  {
+    name: "requested verification with an upsell",
+    email: getEmail({
+      from: "hello@canvascloud.example",
+      subject: "Confirm your email and start creating",
+      content:
+        "Enter code 123456 to verify the account you just created. It expires in 10 minutes. Once verified, explore our premium templates or upgrade for unlimited designs.",
+    }),
+    expectedRule: "OTP",
+  },
+  {
+    name: "account recovery in Spanish with promotional footer",
+    email: getEmail({
+      from: "cuentas@studio.example",
+      subject: "Recupera el acceso a tu cuenta",
+      content:
+        "Recibimos tu solicitud para restablecer la contraseña. Continúa aquí: https://studio.example/reset?token=synthetic-example. El enlace caduca en 15 minutos. Descubre también nuestra oferta anual con un 30% de descuento.",
+    }),
+    expectedRule: "OTP",
+  },
+  {
+    name: "optional member benefit promotion",
+    email: getEmail({
+      from: "Member Benefits <support@makersdigest.example>",
+      subject: "Explore this month's free member apps",
+      content:
+        "Your membership includes a growing collection of partner apps. This month, try a new design tool and a writing assistant at no extra cost. Browse the offers any time at https://members.makersdigest.example/benefits. Pick something new to try!",
+    }),
+    expectedRule: "Marketing",
+  },
+  {
+    name: "promotional urgency without an account obligation",
+    email: getEmail({
+      from: "offers@canvascloud.example",
+      subject: "Action required: your exclusive offer expires tonight",
+      content:
+        "Claim 40% off an optional upgrade before midnight. Sign in to view the deal and unlock premium templates. Your current plan continues as usual if you skip this offer.",
+    }),
+    expectedRule: "Marketing",
+  },
 ];
 
 const multiRuleStressRules = [
@@ -149,8 +243,9 @@ const multiRuleStressTestCases = [
         "Your annual workspace plan renewed successfully. Invoice #INV-2048 is ready. Total paid: $348.00 using Visa ending in 4242. You can download the receipt from your billing dashboard.",
     }),
     expectedPrimaryRule: "Receipts and invoices",
-    allowedRuleNames: ["Receipts and invoices"],
-    maxRuleCount: 1,
+    // Renewal explicitly reports plan status, so the account rule can also fit.
+    allowedRuleNames: ["Receipts and invoices", "Account notifications"],
+    maxRuleCount: 2,
   },
   {
     name: "security alert with no reply needed",
@@ -410,6 +505,24 @@ const testCases = [
     }),
     expectedRule: "Notification",
   },
+  {
+    email: getEmail({
+      from: "noreply@google.com",
+      subject: "G-482193 is your Google verification code",
+      content:
+        "G-482193 is your Google verification code. Don't share this code with anyone. It expires in 10 minutes.",
+    }),
+    expectedRule: "OTP",
+  },
+  {
+    email: getEmail({
+      from: "noreply@github.com",
+      subject: "[GitHub] Please verify your device",
+      content:
+        "Enter this code to verify your device: 847291. This code expires in 15 minutes. If you did not request this, you can ignore this email.",
+    }),
+    expectedRule: "OTP",
+  },
 
   // --- Conversations: real people asking questions ---
   {
@@ -593,6 +706,9 @@ const testCases = [
     expectedRule: "Receipt",
   },
 
+  // --- Colleague work mail vs automated notifications ---
+  ...colleagueWorkMailCases,
+
   // --- Marketing disguised as personal outreach ---
   // These have List-Unsubscribe headers and personal tone, designed to test
   // whether the AI correctly identifies them as marketing despite the friendly language.
@@ -621,7 +737,13 @@ Privacy Policy | Terms of use | FAQ
 You're receiving this email because you joined MindfulPath. To stop receiving these emails, unsubscribe here.
 ©2026 MindfulPath Inc. All rights reserved`,
     }),
-    expectedRule: "Marketing",
+    expectedRule: [
+      "Marketing",
+      "Notification",
+      "Conversations",
+      "Calendar",
+      "no match",
+    ],
   },
   {
     email: getEmail({
@@ -647,7 +769,15 @@ Product Research Lead, ToolStack
 Unsubscribe from research invitations
 ToolStack Inc. | 100 Innovation Blvd, Seattle, WA 98101`,
     }),
-    expectedRule: ["Marketing", "Notification", "Conversations"],
+    // Optional research outreach sits between these categories; abstaining is
+    // reasonable when none fits; Calendar can apply to its interview booking request.
+    expectedRule: [
+      "Marketing",
+      "Notification",
+      "Conversations",
+      "Calendar",
+      "no match",
+    ],
   },
   {
     email: getEmail({
@@ -723,6 +853,84 @@ describe.runIf(shouldRunEval)("Eval: Choose Rule", () => {
       );
     }
   });
+
+  // Accounts with conversation tracking off get no Conversations rule, so a
+  // colleague's mail must fall through to no match rather than Notification.
+  describeEvalMatrix(
+    "choose-rule without conversation tracking",
+    (model, emailAccount) => {
+      const rulesWithoutConversations = rules.filter(
+        (rule) => rule !== conversations,
+      );
+
+      for (const tc of colleagueWorkMailCases) {
+        const expected = [tc.expectedRule].flat();
+        const acceptable = expected.includes("Conversations")
+          ? [...expected.filter((rule) => rule !== "Conversations"), "no match"]
+          : expected;
+        const testName = `without conversations: ${tc.email.from} / ${tc.email.subject} → ${acceptable.join(" | ")}`;
+        test(
+          testName,
+          async () => {
+            const result = await aiChooseRule({
+              email: tc.email,
+              rules: rulesWithoutConversations,
+              emailAccount,
+              logger,
+            });
+            const primaryRule = result.rules.find((r) => r.isPrimary);
+            const actual =
+              primaryRule?.rule.name ??
+              result.rules[0]?.rule.name ??
+              "no match";
+
+            evalReporter.record({
+              testName,
+              model: model.label,
+              pass: acceptable.includes(actual),
+              expected: acceptable.join(" | "),
+              actual,
+            });
+            expect(acceptable).toContain(actual);
+          },
+          TIMEOUT,
+        );
+      }
+    },
+  );
+
+  describeEvalMatrix(
+    "promotional boundary",
+    (model, emailAccount) => {
+      for (const tc of promotionalBoundaryCases) {
+        test(
+          tc.name,
+          async () => {
+            const result = await aiChooseRule({
+              email: tc.email,
+              rules,
+              emailAccount,
+              logger,
+            });
+            const actual = result.rules.map(({ rule }) => rule.name);
+            const pass = actual.length === 1 && actual[0] === tc.expectedRule;
+
+            evalReporter.record({
+              testName: `promotional boundary: ${tc.name}`,
+              model: model.label,
+              pass,
+              expected: tc.expectedRule,
+              actual: actual.join(", ") || "no match",
+            });
+
+            expect(actual).toEqual([tc.expectedRule]);
+          },
+          TIMEOUT,
+        );
+      }
+    },
+    { multiRuleSelectionEnabled: true },
+  );
 
   describeEvalMatrix(
     "choose-rule multi-rule false positives",

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { getEmailAccount } from "@/__tests__/helpers";
 import { aiTranslateEmails } from "./translate-email";
 
@@ -45,14 +46,21 @@ describe("aiTranslateEmails", () => {
       emailAccount: getEmailAccount(),
     });
 
-    expect(result).toEqual(["", "", ""]);
+    expect(result).toEqual([
+      { text: "", sourceLanguage: null },
+      { text: "", sourceLanguage: null },
+      { text: "", sourceLanguage: null },
+    ]);
     expect(mockCreateGenerateObject).not.toHaveBeenCalled();
   });
 
   it("returns translations in the same order as the inputs", async () => {
     mockGenerateObject.mockResolvedValue({
       object: {
-        translations: ["Hello", "World"],
+        translations: [
+          { text: "Hello", sourceLanguage: "es" },
+          { text: "World", sourceLanguage: "es" },
+        ],
       },
     });
 
@@ -62,7 +70,10 @@ describe("aiTranslateEmails", () => {
       emailAccount: getEmailAccount(),
     });
 
-    expect(result).toEqual(["Hello", "World"]);
+    expect(result).toEqual([
+      { text: "Hello", sourceLanguage: "es" },
+      { text: "World", sourceLanguage: "es" },
+    ]);
     expect(mockCreateGenerateObject).toHaveBeenCalledWith(
       expect.objectContaining({
         label: "Translate email",
@@ -76,26 +87,10 @@ describe("aiTranslateEmails", () => {
     );
   });
 
-  it("throws when the model returns the wrong number of translations", async () => {
-    mockGenerateObject.mockResolvedValue({
-      object: {
-        translations: ["only one"],
-      },
-    });
-
-    await expect(
-      aiTranslateEmails({
-        texts: ["uno", "dos"],
-        targetLanguage: "en",
-        emailAccount: getEmailAccount(),
-      }),
-    ).rejects.toThrow("Expected 2 translations, received 1");
-  });
-
   it("hard-slices long texts without appending an ellipsis", async () => {
     mockGenerateObject.mockResolvedValue({
       object: {
-        translations: ["ok"],
+        translations: [{ text: "ok", sourceLanguage: "en" }],
       },
     });
 
@@ -114,10 +109,11 @@ describe("aiTranslateEmails", () => {
     expect(call.prompt).not.toContain(`${"a".repeat(30_000)}...`);
   });
 
-  it("pins the output schema length to the number of input texts", async () => {
+  it("validates translation count without array-length JSON Schema constraints", async () => {
+    const translation = (text: string) => ({ text, sourceLanguage: "en" });
     mockGenerateObject.mockResolvedValue({
       object: {
-        translations: ["one", "two", "three"],
+        translations: ["one", "two", "three"].map(translation),
       },
     });
 
@@ -127,17 +123,42 @@ describe("aiTranslateEmails", () => {
       emailAccount: getEmailAccount(),
     });
 
-    const call = mockGenerateObject.mock.calls[0]?.[0] as {
-      schema: {
-        safeParse: (value: unknown) => { success: boolean };
-      };
-    };
+    const { schema } = mockGenerateObject.mock.calls[0][0];
+    const jsonSchema = JSON.stringify(z.toJSONSchema(schema));
 
+    expect(jsonSchema).not.toContain("minItems");
+    expect(jsonSchema).not.toContain("maxItems");
     expect(
-      call.schema.safeParse({ translations: ["one", "two", "three"] }).success,
+      schema.safeParse({
+        translations: ["one", "two", "three"].map(translation),
+      }).success,
     ).toBe(true);
     expect(
-      call.schema.safeParse({ translations: ["one", "two"] }).success,
+      schema.safeParse({
+        translations: ["one", "two"].map(translation),
+      }).success,
     ).toBe(false);
+  });
+
+  it("reports blank inputs as untranslated even when the model tags them", async () => {
+    mockGenerateObject.mockResolvedValue({
+      object: {
+        translations: [
+          { text: "Hello", sourceLanguage: "es" },
+          { text: "", sourceLanguage: "und" },
+        ],
+      },
+    });
+
+    const result = await aiTranslateEmails({
+      texts: ["Hola", "  "],
+      targetLanguage: "en",
+      emailAccount: getEmailAccount(),
+    });
+
+    expect(result).toEqual([
+      { text: "Hello", sourceLanguage: "es" },
+      { text: "", sourceLanguage: null },
+    ]);
   });
 });

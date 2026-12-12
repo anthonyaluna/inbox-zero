@@ -1,390 +1,856 @@
 "use client";
 
-import { useHotkeys } from "react-hotkeys-hook";
 import {
-  Combobox,
-  ComboboxInput,
-  ComboboxOption,
-  ComboboxOptions,
-} from "@headlessui/react";
-import { CheckCircleIcon, TrashIcon, XIcon } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
-import { type SubmitHandler, useForm } from "react-hook-form";
+  type EmailAttachmentMetadata,
+  EMAIL_INLINE_IMAGE_MIME_TYPES,
+} from "@inboxzero/email-editor/core";
+import {
+  EmailEditor,
+  type EmailEditorHandle,
+  type EmailEditorState,
+} from "@inboxzero/email-editor/web";
+import {
+  ImageIcon,
+  PaperclipIcon,
+  PictureInPicture2Icon,
+  TrashIcon,
+} from "lucide-react";
+import { Trans, useLingui } from "@lingui/react/macro";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
+import { useForm } from "react-hook-form";
 import useSWR from "swr";
-import { z } from "zod";
-import { Input, Label } from "@/components/Input";
-import { toastError, toastSuccess } from "@/components/Toast";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import type { GetEmailAccountsResponse } from "@/app/api/user/email-accounts/route";
+import type { GetSignatureResponse } from "@/app/api/user/signature/route";
+import type { GetSendAsResponse } from "@/app/api/user/send-as/route";
+import { formatSendAsAddress, type SendAsAddress } from "@/utils/email/send-as";
 import { ButtonLoader } from "@/components/Loading";
-import { env } from "@/env";
-import { extractNameFromEmail } from "@/utils/email";
-import { Tiptap, type TiptapHandle } from "@/components/editor/Tiptap";
-import { sendEmailAction } from "@/utils/actions/mail";
-import type { ContactsResponse } from "@/app/api/google/contacts/route";
-import type { SendEmailBody } from "@/utils/gmail/mail";
-import { CommandShortcut } from "@/components/ui/command";
-import { useModifierKey } from "@/hooks/useModifierKey";
+import { LoadingContent } from "@/components/LoadingContent";
+import { Tooltip } from "@/components/Tooltip";
+import { VoiceInput } from "@/components/voice/VoiceInput";
+import { toastError } from "@/components/Toast";
+import { Button } from "@/components/ui/button";
+import { getAccountScopedKey } from "@/utils/swr";
+import { useEmailAccountFull } from "@/hooks/useEmailAccountFull";
+import { useLocalReplyDraft } from "@/hooks/useLocalReplyDraft";
+import {
+  MailCoverageGate,
+  useMailEngineDemand,
+} from "@/utils/mail-engine/MailEngineHost";
+import { useOptionalMailClient } from "@inboxzero/mail-react/MailEngineProvider";
+import { getActiveMailClient } from "@/utils/mail-engine/active-client";
+import {
+  MAIL_SHORTCUT_SCOPES,
+  type ShortcutHandler,
+} from "@/lib/shortcuts/registry";
+import { ShortcutsProvider } from "@/lib/shortcuts/ShortcutsProvider";
+import { useShortcuts } from "@/lib/shortcuts/useShortcuts";
 import { useAccount } from "@/providers/EmailAccountProvider";
+import type { StoredReplyDraft } from "@/utils/mail-engine/reply-drafts";
+import type {
+  ReplyDraftIdentity,
+  ReplyDraftMode,
+} from "@/utils/mail-engine/reply-drafts";
+import type { SendEmailBody } from "@/utils/types/mail";
+import { cn } from "@/utils";
+import type { ComposeRecipientField } from "./compose-recipients";
+import { DeliveryOptions, type DeliveryOptionsHandle } from "./DeliveryOptions";
+import { resolveRemoteImages } from "./resolve-remote-images";
+import { useComposeSnippets } from "./useComposeSnippets";
+import {
+  getReminderAfterSendTimeChange,
+  parseDeliveryTimes,
+} from "./delivery-times";
+import { getReplyToEmailPayload } from "./reply-to-email-payload";
+import { SendWarningsDialog } from "./SendWarningsDialog";
+import { useComposeDraftAttachments } from "./useComposeDraftAttachments";
+import { useComposeDraft } from "./useComposeDraft";
+import { useComposeAttachments } from "./useComposeAttachments";
+import { useComposeSend } from "./useComposeSend";
+import type { ComposeAttachment } from "./compose-attachments";
+import { ComposeAttachmentList } from "./ComposeAttachmentList";
+import { ComposeHeaderFields } from "./ComposeHeaderFields";
+import { ComposeSignaturePicker } from "./ComposeSignaturePicker";
+import { findSignatureId, getDraftSignatureHtml } from "./find-signature-id";
+import {
+  createInitialComposeContent,
+  findSelectableSendAs,
+  getSendAsSignatureHtml,
+  withSentWithFooter,
+} from "./initial-compose-content";
 
 export type ReplyingToEmail = {
   threadId?: string;
   headerMessageId?: string;
   messageId?: string;
+  forwardedMessageId?: string;
+  /**
+   * The files that travel with a forward. They stay on the provider until the
+   * send, so the composer shows them without ever holding their bytes.
+   */
+  /** An opened mailbox draft that already holds files. */
+  draftHasAttachments?: boolean;
+  forwardedAttachments?: Pick<
+    EmailAttachmentMetadata,
+    "id" | "filename" | "mimeType" | "size"
+  >[];
   references?: string;
   subject: string;
   to: string;
+  /**
+   * Addresses to reply from, best first. The first that is one of the user's
+   * send-as addresses is used, so mail sent to an alias is answered from it.
+   */
+  fromHint?: string;
   cc?: string;
   bcc?: string;
-  draftHtml?: string | undefined; // The part being written/edited
-  quotedContentHtml?: string | undefined; // The part being quoted/replied to
-  date?: string; // The date of the original email
+  draftHtml?: string;
+  quotedContentHtml?: string;
+  signatureHtml?: string;
+  date?: string;
 };
 
-export const ComposeEmailForm = ({
-  replyingToEmail,
-  refetch,
-  onSuccess,
-  onDiscard,
-}: {
+type ComposeEmailFormProps = {
+  fromAccounts?: GetEmailAccountsResponse["emailAccounts"];
+  /** One of `fromAccounts` to write from until the user picks a sender. */
+  defaultFromAccountId?: string;
+  /** Given the sender once the user picks one or starts writing. */
+  onSenderFixed?: (emailAccountId: string) => void;
+  layout?: "default" | "window";
+  providerDraftMessageId?: string;
+  draftKeyMessageId?: string;
+  draftMode?: ReplyDraftMode;
+  draftSessionId?: string;
   replyingToEmail?: ReplyingToEmail;
   refetch?: () => void;
   onSuccess?: (messageId: string, threadId: string) => void;
-  onDiscard?: () => void;
-}) => {
-  const { emailAccountId } = useAccount();
-  const [showFullContent, setShowFullContent] = useState(false);
-  const { symbol } = useModifierKey();
-  const formRef = useRef<HTMLFormElement>(null);
+  onMarkDone?: () => void;
+  /** Given the send's operation id just before it is queued to the outbox. */
+  onSubmitting?: (operationId: string) => () => void;
+  onClose?: (queuedOperationId?: string) => void;
+  /** Given the account the restored message was written from. */
+  onRestore?: (emailAccountId: string) => void;
+  onDiscard?: (draftId?: string) => boolean | Promise<boolean>;
+  onPopOut?: () => void;
+  /** Text to quote into the body; cleared through `onQuoteInserted`. */
+  quote?: string;
+  onQuoteInserted?: () => void;
+};
 
+export type ComposeFormValues = Omit<
+  SendEmailBody,
+  "attachments" | "messageHtml"
+>;
+
+export function ComposeEmailForm(props: ComposeEmailFormProps) {
+  useMailEngineDemand();
+  return (
+    <MailCoverageGate>
+      <ComposeEmailFormWithEngine {...props} />
+    </MailCoverageGate>
+  );
+}
+
+function ComposeEmailFormWithEngine(props: ComposeEmailFormProps) {
+  const { emailAccountId, provider, userEmail } = useAccount();
+  // The default can arrive after the form opens, so it applies until the
+  // user picks a sender or starts writing, which keeps what they wrote.
+  const [fixedEmailAccountId, setFixedEmailAccountId] = useState<string>();
+  const selectedEmailAccountId =
+    fixedEmailAccountId ?? props.defaultFromAccountId ?? emailAccountId;
+  const fixSender = (accountId: string) => {
+    setFixedEmailAccountId(accountId);
+    props.onSenderFixed?.(accountId);
+  };
+  const selectedAccountOverride =
+    selectedEmailAccountId === emailAccountId
+      ? undefined
+      : selectedEmailAccountId;
+  const {
+    data: emailAccount,
+    error,
+    isLoading,
+  } = useEmailAccountFull(selectedAccountOverride);
+  const selectedFromAccount = props.fromAccounts?.find(
+    (account) => account.id === selectedEmailAccountId,
+  );
+  const selectedAccountProvider =
+    selectedFromAccount?.account.provider ?? provider;
+  // The already-loaded account list knows the address, so compose still opens
+  // when the lookup fails offline.
+  const sendingAddress =
+    emailAccount?.email ||
+    selectedFromAccount?.email ||
+    (selectedAccountOverride ? undefined : userEmail);
+  // A failed lookup still lets the user compose, just without a signature.
+  // Compose waits only while there is neither data nor an error: SWR keeps
+  // isLoading set for a request started before the reload snapshot filled the
+  // cache, and a reconnect refetch must not swap the open form to a spinner.
+  // The form reads these only when it mounts, so after switching sender it
+  // must wait for the new account's values rather than show the previous ones.
+  const { data: composeSignature, error: signatureError } =
+    useSWR<GetSignatureResponse>(
+      getAccountScopedKey("/api/user/signature", selectedEmailAccountId),
+      { keepPreviousData: false },
+    );
+  // A failed lookup sends from the default address, as before.
+  const { data: sendAs, error: sendAsError } = useSWR<GetSendAsResponse>(
+    getAccountScopedKey("/api/user/send-as", selectedEmailAccountId),
+    { keepPreviousData: false },
+  );
+
+  const localDraftIdentity = props.draftSessionId
+    ? {
+        emailAccountId: selectedEmailAccountId,
+        threadId: props.replyingToEmail?.threadId ?? props.draftSessionId,
+        messageId: props.draftSessionId,
+      }
+    : undefined;
+
+  const localDraft = useLocalReplyDraft(
+    localDraftIdentity,
+    !props.providerDraftMessageId &&
+      props.draftKeyMessageId &&
+      props.replyingToEmail?.threadId
+      ? {
+          emailAccountId: selectedEmailAccountId,
+          threadId: props.replyingToEmail.threadId,
+          messageId: props.draftKeyMessageId,
+        }
+      : undefined,
+    props.draftMode,
+  );
+  const composeSessionKey = `${selectedEmailAccountId}:${props.replyingToEmail?.threadId ?? ""}:${props.draftSessionId ?? ""}`;
+  const draftAttachments = useComposeDraftAttachments({
+    emailAccountId: selectedEmailAccountId,
+    sessionKey: composeSessionKey,
+    storedDraft: localDraft.draft,
+    loadMailboxDraft: Boolean(
+      props.providerDraftMessageId &&
+        props.replyingToEmail?.draftHasAttachments,
+    ),
+    providerDraftMessageId: props.providerDraftMessageId,
+    enabled: !localDraft.isLoading,
+  });
+  return (
+    <LoadingContent
+      error={sendingAddress ? undefined : error}
+      loading={
+        (!sendingAddress && isLoading) ||
+        localDraft.isLoading ||
+        draftAttachments.isLoading ||
+        (!composeSignature && !signatureError) ||
+        (!sendAs && !sendAsError)
+      }
+    >
+      {sendingAddress && (
+        <ShortcutsProvider scopes={MAIL_SHORTCUT_SCOPES}>
+          <ComposeEmailFormContent
+            {...props}
+            localDraftIdentity={localDraftIdentity}
+            storedDraft={localDraft.draft}
+            initialAttachments={draftAttachments.attachments}
+            initialProviderDraftId={draftAttachments.draftId}
+            initialDraftMissing={draftAttachments.draftMissing}
+            draftLoadError={localDraft.error}
+            accountProvider={selectedAccountProvider}
+            accountSignatureHtml={composeSignature?.signatureHtml ?? ""}
+            sendingAddress={sendingAddress}
+            sendAsAddresses={sendAs?.addresses ?? []}
+            sentWithFooterHtml={composeSignature?.footerHtml ?? ""}
+            signatures={composeSignature?.signatures ?? []}
+            key={composeSessionKey}
+            onSelectEmailAccount={fixSender}
+            onWrite={() => {
+              if (!fixedEmailAccountId) fixSender(selectedEmailAccountId);
+            }}
+            selectedEmailAccountId={selectedEmailAccountId}
+          />
+        </ShortcutsProvider>
+      )}
+    </LoadingContent>
+  );
+}
+
+function ComposeEmailFormContent({
+  layout = "default",
+  draftKeyMessageId,
+  providerDraftMessageId,
+  draftMode,
+  storedDraft,
+  draftLoadError,
+  replyingToEmail,
+  fromAccounts,
+  accountProvider,
+  accountSignatureHtml,
+  sendingAddress,
+  sendAsAddresses,
+  sentWithFooterHtml,
+  signatures,
+  selectedEmailAccountId,
+  onSelectEmailAccount,
+  onWrite,
+  refetch,
+  onSuccess,
+  onMarkDone,
+  onSubmitting,
+  onClose,
+  onRestore,
+  onDiscard,
+  onPopOut,
+  quote,
+  onQuoteInserted,
+  localDraftIdentity,
+  initialAttachments,
+  initialProviderDraftId,
+  initialDraftMissing,
+}: ComposeEmailFormProps & {
+  localDraftIdentity?: ReplyDraftIdentity;
+  storedDraft?: StoredReplyDraft;
+  initialAttachments: ComposeAttachment[];
+  initialProviderDraftId?: string;
+  initialDraftMissing: boolean;
+  draftLoadError?: Error;
+  accountProvider: string;
+  accountSignatureHtml: string;
+  sendingAddress: string;
+  sendAsAddresses: SendAsAddress[];
+  sentWithFooterHtml: string;
+  signatures: GetSignatureResponse["signatures"];
+  selectedEmailAccountId: string;
+  onSelectEmailAccount: (emailAccountId: string) => void;
+  onWrite: () => void;
+}) {
+  const { t, i18n } = useLingui();
+  const isComposeWindow = layout === "window";
+  const isInlineReply = Boolean(draftKeyMessageId && replyingToEmail?.threadId);
+  const canScheduleDelivery = isInlineReply || isComposeWindow;
+  const initialSendAs = findSelectableSendAs(
+    replyingToEmail?.fromHint,
+    sendAsAddresses,
+  );
+  const initialFrom = initialSendAs && formatSendAsAddress(initialSendAs);
+  const client = useOptionalMailClient() ?? getActiveMailClient();
+  const [sendAt, setSendAt] = useState(storedDraft?.content?.sendAt ?? "");
+  const [remindAt, setRemindAt] = useState(
+    storedDraft?.content?.remindAt ?? "",
+  );
+  const [submissionError, setSubmissionError] = useState(() => {
+    const times = parseDeliveryTimes(sendAt, remindAt);
+    return times.valid ? "" : i18n._(times.error);
+  });
+  const editorInitialized = useRef(false);
+  const [editorReady, setEditorReady] = useState(false);
+
+  const [initialComposer] = useState(() =>
+    createInitialComposeContent({
+      storedDraft,
+      initialAttachments,
+      replyingToEmail,
+      initialSendAs,
+      sendAsAddresses,
+      accountSignatureHtml,
+      sentWithFooterHtml,
+    }),
+  );
+  const { draft: initialDraft, preservedBlocks } = initialComposer;
+  const [signatureId, setSignatureId] = useState(() =>
+    findSignatureId(signatures, getDraftSignatureHtml(initialDraft)),
+  );
+  const pendingRecipientsRef = useRef<Record<ComposeRecipientField, string>>({
+    to: "",
+    cc: "",
+    bcc: "",
+  });
+  // Forwards start without a recipient, so focus To. Replies already have one.
+  const focusRecipientField = draftMode === "forward" || !replyingToEmail;
+  const isMountedRef = useRef(true);
+  const editorRef = useRef<EmailEditorHandle>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const inlineImageInputRef = useRef<HTMLInputElement>(null);
+  const sendAndMarkDoneButtonRef = useRef<HTMLButtonElement>(null);
+  const deliveryOptionsRef = useRef<DeliveryOptionsHandle>(null);
+  const shortcutOwnerId = useId();
   const {
     register,
+    getValues,
     handleSubmit,
     formState: { errors, isSubmitting },
     watch,
     setValue,
-  } = useForm<SendEmailBody>({
-    defaultValues: {
-      replyToEmail: getReplyToEmailPayload(replyingToEmail),
-      subject: replyingToEmail?.subject,
-      to: replyingToEmail?.to,
-      cc: replyingToEmail?.cc,
-      messageHtml: replyingToEmail?.draftHtml,
-    },
+  } = useForm<ComposeFormValues>({
+    defaultValues: storedDraft?.content?.values
+      ? {
+          // Drafts saved before send-as support carry no sender; leaving it
+          // unset would show the default while the mailbox draft keeps its own.
+          ...storedDraft.content.values,
+          from: storedDraft.content.values.from ?? initialFrom,
+        }
+      : {
+          replyToEmail: getReplyToEmailPayload(replyingToEmail),
+          subject: replyingToEmail?.subject,
+          from: initialFrom,
+          to: replyingToEmail?.to,
+          cc: replyingToEmail?.cc,
+          bcc: replyingToEmail?.bcc,
+        },
+  });
+  const {
+    onSlashKeyDown,
+    onSlashTrigger,
+    toolbar: snippetToolbar,
+  } = useComposeSnippets({
+    editorRef,
+    to: watch("to"),
   });
 
-  const onSubmit: SubmitHandler<SendEmailBody> = useCallback(
-    async (data) => {
-      const enrichedData = {
-        ...data,
-        replyToEmail: getReplyToEmailPayload(data.replyToEmail),
-        messageHtml: showFullContent
-          ? data.messageHtml || ""
-          : `${data.messageHtml || ""}<br>${replyingToEmail?.quotedContentHtml || ""}`,
-      };
+  const draft = useComposeDraft({
+    emailAccountId: selectedEmailAccountId,
+    accountProvider,
+    client,
+    storedDraft,
+    draftLoadError,
+    localDraftIdentity,
+    providerDraftMessageId,
+    initialProviderDraftId,
+    initialDraftMissing,
+    draftMode,
+    initialComposer,
+    editorRef,
+    getValues,
+    watch,
+    pendingRecipientsRef,
+    sendAt,
+    remindAt,
+  });
+  const {
+    attachments,
+    captureDraft,
+    flushDraft,
+    draftSaveError,
+    providerAutosaveError,
+    discard,
+    isDiscarding,
+  } = draft;
+  const {
+    forwardedAttachments,
+    addFiles,
+    removeAttachment,
+    removeUnusedInlineAttachments,
+    handleFileInput,
+  } = useComposeAttachments({
+    draft,
+    emailAccountId: selectedEmailAccountId,
+    editorRef,
+    isSubmitting,
+    replyingToEmail,
+  });
 
-      try {
-        const res = await sendEmailAction(emailAccountId, enrichedData);
-        if (res?.serverError) {
-          toastError({
-            description: "There was an error sending the email :(",
-          });
-        } else if (res?.data) {
-          toastSuccess({ description: "Email sent!" });
-          onSuccess?.(res.data.messageId ?? "", res.data.threadId ?? "");
-        }
-      } catch (error) {
-        console.error(error);
-        toastError({ description: "There was an error sending the email :(" });
-      }
+  const handleEditorStateChange = (state: EmailEditorState) => {
+    removeUnusedInlineAttachments(state.inlineContentIds);
+    if (!editorInitialized.current) {
+      queueMicrotask(() => {
+        editorInitialized.current = true;
+        setEditorReady(true);
+      });
+      return;
+    }
+    captureDraft();
+  };
 
-      refetch?.();
+  // Inserted once the editor is live so the quote is captured into the draft.
+  useEffect(() => {
+    if (!quote || !editorReady) return;
+    if (editorRef.current?.insertQuote(quote)) onQuoteInserted?.();
+  }, [quote, editorReady, onQuoteInserted]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const { onSubmit, sendWarnings, dismissSendWarnings, sendDespiteWarnings } =
+    useComposeSend({
+      draft,
+      initialComposer,
+      emailAccountId: selectedEmailAccountId,
+      client,
+      editorRef,
+      formRef,
+      sendAndMarkDoneButtonRef,
+      pendingRecipientsRef,
+      forwardedAttachmentCount: forwardedAttachments.length,
+      sendAt,
+      remindAt,
+      setSubmissionError,
+      isInlineReply,
+      canScheduleDelivery,
+      replyingToEmail,
+      draftKeyMessageId,
+      providerDraftMessageId,
+      localDraftIdentity,
+      refetch,
+      onSuccess,
+      onMarkDone,
+      onSubmitting,
+      onClose,
+      onRestore,
+    });
+
+  const updatePendingRecipient = useCallback(
+    (field: ComposeRecipientField, query: string) => {
+      pendingRecipientsRef.current[field] = query;
+      queueMicrotask(() => {
+        if (isMountedRef.current) captureDraft();
+      });
     },
-    [refetch, onSuccess, showFullContent, replyingToEmail, emailAccountId],
+    [captureDraft],
   );
 
-  useHotkeys(
-    "mod+enter",
-    (e) => {
-      e.preventDefault();
-      if (!isSubmitting) {
-        formRef.current?.requestSubmit();
-      }
-    },
-    {
-      enableOnFormTags: true,
-      enableOnContentEditable: true,
-      preventDefault: true,
-    },
-  );
-
-  const [searchQuery, setSearchQuery] = useState("");
-  const { data } = useSWR<ContactsResponse, { error: string }>(
-    env.NEXT_PUBLIC_CONTACTS_ENABLED
-      ? `/api/google/contacts?query=${searchQuery}`
-      : null,
-    {
-      keepPreviousData: true,
-    },
-  );
-
-  // TODO not in love with how this was implemented
-  const selectedEmailAddressses = watch("to", "").split(",").filter(Boolean);
-
-  const onRemoveSelectedEmail = (emailAddress: string) => {
-    const filteredEmailAddresses = selectedEmailAddressses.filter(
-      (email) => email !== emailAddress,
+  const selectedSendAs = findSelectableSendAs(watch("from"), sendAsAddresses);
+  // Gmail swaps in each address's own signature, keeping what was written.
+  const changeSendAs = (email: string) => {
+    const address = sendAsAddresses.find((item) => item.email === email);
+    if (!address) return;
+    const previousSignature = getSendAsSignatureHtml(
+      selectedSendAs,
+      sendAsAddresses,
+      accountSignatureHtml,
     );
-    setValue("to", filteredEmailAddresses.join(","));
-  };
-
-  const handleComboboxOnChange = (values: string[]) => {
-    // this assumes last value given by combobox is user typed value
-    const lastValue = values[values.length - 1];
-
-    const { success } = z.string().email().safeParse(lastValue);
-    if (success) {
-      setValue("to", values.join(","));
-      setSearchQuery("");
+    const nextSignature = getSendAsSignatureHtml(
+      address,
+      sendAsAddresses,
+      accountSignatureHtml,
+    );
+    setValue("from", formatSendAsAddress(address));
+    if (nextSignature !== previousSignature) {
+      editorRef.current?.replaceSignature(
+        withSentWithFooter(nextSignature, sentWithFooterHtml),
+      );
+      setSignatureId(findSignatureId(signatures, nextSignature));
     }
   };
+  const handleSendAtChange = (value: string) => {
+    const nextRemindAt = getReminderAfterSendTimeChange(value, remindAt);
+    setSubmissionError("");
+    setSendAt(value);
+    setRemindAt(nextRemindAt);
+    captureDraft({ sendAt: value, remindAt: nextRemindAt });
+  };
+  const handleRemindAtChange = (value: string) => {
+    setSubmissionError("");
+    setRemindAt(value);
+    captureDraft({ remindAt: value });
+  };
+  const handleDiscard = useCallback(async () => {
+    if (!onDiscard || isSubmitting) return;
+    await discard(onDiscard);
+  }, [discard, isSubmitting, onDiscard]);
 
-  const [editReply, setEditReply] = useState(false);
-
-  const handleEditorChange = useCallback(
-    (html: string) => {
-      setValue("messageHtml", html);
-    },
-    [setValue],
+  // The popped-out composer reopens from the local draft, so keep writing
+  // here if the latest edits could not be saved.
+  const handlePopOut = async () => {
+    if (!onPopOut || isSubmitting) return;
+    if (await flushDraft()) onPopOut();
+  };
+  const popOutButton = onPopOut && (
+    <Tooltip shortcuts={["popOutDraft"]}>
+      <Button
+        aria-label={t`Pop out draft`}
+        className="ml-auto size-7 shrink-0 hover:bg-transparent"
+        disabled={isSubmitting}
+        onClick={handlePopOut}
+        size="icon"
+        type="button"
+        variant="ghostMuted"
+      >
+        <PictureInPicture2Icon className="size-4" />
+      </Button>
+    </Tooltip>
   );
 
-  const editorRef = useRef<TiptapHandle>(null);
-
-  const showExpandedContent = useCallback(() => {
-    if (!showFullContent) {
-      try {
-        editorRef.current?.appendContent(
-          replyingToEmail?.quotedContentHtml ?? "",
-        );
-      } catch (error) {
-        console.error("Failed to append content:", error);
-        toastError({ description: "Failed to show full content" });
-        return; // Don't set showFullContent to true if append failed
-      }
-    }
-    setShowFullContent(true);
-  }, [showFullContent, replyingToEmail?.quotedContentHtml]);
+  const forThisForm =
+    (handler: () => void): ShortcutHandler =>
+    (event) => {
+      if (isShortcutForForm(event, formRef.current, shortcutOwnerId)) handler();
+    };
+  useShortcuts({
+    send: forThisForm(() => {
+      if (!isSubmitting) formRef.current?.requestSubmit();
+    }),
+    sendAndMarkDone: onMarkDone
+      ? forThisForm(() => {
+          const submitter = sendAndMarkDoneButtonRef.current;
+          if (submitter && !isSubmitting)
+            formRef.current?.requestSubmit(submitter);
+        })
+      : undefined,
+    sendLater:
+      canScheduleDelivery && !isSubmitting
+        ? forThisForm(() => deliveryOptionsRef.current?.open("sendLater"))
+        : undefined,
+    remindMe:
+      canScheduleDelivery && !isSubmitting
+        ? forThisForm(() => deliveryOptionsRef.current?.open("remindMe"))
+        : undefined,
+    attachFiles: forThisForm(() => {
+      if (!isSubmitting) attachmentInputRef.current?.click();
+    }),
+    popOutDraft: onPopOut ? forThisForm(handlePopOut) : undefined,
+    discardDraft: onDiscard ? forThisForm(handleDiscard) : undefined,
+  });
 
   return (
-    <form ref={formRef} onSubmit={handleSubmit(onSubmit)} className="space-y-2">
-      {replyingToEmail?.to && !editReply ? (
-        <button
-          type="button"
-          className="flex gap-1 text-left"
-          onClick={() => setEditReply(true)}
-        >
-          <span className="text-green-500">Draft</span>{" "}
-          <span className="max-w-md break-words text-foreground">
-            to {extractNameFromEmail(replyingToEmail.to)}
-          </span>
-        </button>
-      ) : (
-        <>
-          {env.NEXT_PUBLIC_CONTACTS_ENABLED ? (
-            <div className="flex space-x-2">
-              <div className="mt-2">
-                <Label name="to" label="To" />
-              </div>
-              <Combobox
-                value={selectedEmailAddressses}
-                onChange={handleComboboxOnChange}
-                multiple
-              >
-                <div className="flex min-h-10 w-full flex-1 flex-wrap items-center gap-1.5 rounded-md text-sm disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-muted-foreground">
-                  {selectedEmailAddressses.map((emailAddress) => (
-                    <Badge
-                      key={emailAddress}
-                      variant="secondary"
-                      className="cursor-pointer rounded-md"
-                      onClick={() => {
-                        onRemoveSelectedEmail(emailAddress);
-                        setSearchQuery(emailAddress);
-                      }}
-                    >
-                      {extractNameFromEmail(emailAddress)}
-
-                      <button
-                        type="button"
-                        onClick={() => onRemoveSelectedEmail(emailAddress)}
-                      >
-                        <XIcon className="ml-1.5 size-3" />
-                      </button>
-                    </Badge>
-                  ))}
-
-                  <div className="relative flex-1">
-                    <ComboboxInput
-                      value={searchQuery}
-                      className="w-full border-none bg-background p-0 text-sm focus:border-none focus:ring-0"
-                      onChange={(event) => setSearchQuery(event.target.value)}
-                      onKeyUp={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          setValue(
-                            "to",
-                            [...selectedEmailAddressses, searchQuery].join(","),
-                          );
-                          setSearchQuery("");
-                        }
-                      }}
-                    />
-
-                    {!!data?.result?.length && (
-                      <ComboboxOptions
-                        className={
-                          "absolute z-10 mt-1 max-h-60 overflow-auto rounded-md bg-popover py-1 text-base shadow-lg ring-1 ring-border focus:outline-none sm:text-sm"
-                        }
-                      >
-                        <ComboboxOption
-                          className="h-0 w-0 overflow-hidden"
-                          value={searchQuery}
-                        />
-                        {data?.result.map((contact) => {
-                          const person = {
-                            emailAddress:
-                              contact.person?.emailAddresses?.[0].value,
-                            name: contact.person?.names?.[0].displayName,
-                            profilePictureUrl: contact.person?.photos?.[0].url,
-                          };
-
-                          return (
-                            <ComboboxOption
-                              className={({ focus }) =>
-                                `cursor-default select-none px-4 py-1 text-foreground ${
-                                  focus && "bg-accent"
-                                }`
-                              }
-                              key={person.emailAddress}
-                              value={person.emailAddress}
-                            >
-                              {({ selected }: { selected: boolean }) => (
-                                <div className="my-2 flex items-center">
-                                  {selected ? (
-                                    <div className="flex h-12 w-12 items-center justify-center rounded-full">
-                                      <CheckCircleIcon className="h-6 w-6" />
-                                    </div>
-                                  ) : (
-                                    <Avatar>
-                                      <AvatarImage
-                                        src={person.profilePictureUrl!}
-                                        alt={
-                                          person.emailAddress ||
-                                          "Profile picture"
-                                        }
-                                      />
-                                      <AvatarFallback>
-                                        {person.emailAddress?.[0] || "A"}
-                                      </AvatarFallback>
-                                    </Avatar>
-                                  )}
-                                  <div className="ml-4 flex flex-col justify-center">
-                                    <div className="text-foreground">
-                                      {person.name}
-                                    </div>
-                                    <div className="text-sm font-semibold text-muted-foreground">
-                                      {person.emailAddress}
-                                    </div>
-                                  </div>
-                                </div>
-                              )}
-                            </ComboboxOption>
-                          );
-                        })}
-                      </ComboboxOptions>
-                    )}
-                  </div>
-                </div>
-              </Combobox>
-            </div>
-          ) : (
-            <Input
-              type="text"
-              name="to"
-              label="To"
-              registerProps={register("to", { required: true })}
-              error={errors.to}
-            />
-          )}
-
-          <Input
-            type="text"
-            name="subject"
-            registerProps={register("subject", { required: true })}
-            error={errors.subject}
-            placeholder="Subject"
-            className="border border-input bg-background focus:border-slate-200 focus:ring-0 focus:ring-slate-200"
-          />
-        </>
+    <form
+      data-inline-reply={isInlineReply || undefined}
+      ref={formRef}
+      style={
+        isInlineReply && !isComposeWindow
+          ? ({
+              "--email-editor-content-min-height": "56px",
+              "--email-editor-content-padding": "0.25rem 0",
+            } as CSSProperties)
+          : undefined
+      }
+      onInput={onWrite}
+      onSubmit={handleSubmit(onSubmit)}
+      className={cn(
+        isComposeWindow
+          ? "flex h-full min-h-0 flex-col overflow-hidden [&_[data-email-editor-root]]:min-h-0 [&_[data-email-editor-root]]:flex-1"
+          : "space-y-2",
+        isInlineReply &&
+          "[&_[data-email-editor-root]]:text-neutral-900 dark:[&_[data-email-editor-root]]:text-neutral-100",
+        isInlineReply &&
+          !isComposeWindow &&
+          "space-y-2 border-t border-border pt-4",
       )}
-
-      <Tiptap
-        ref={editorRef}
-        initialContent={replyingToEmail?.draftHtml}
-        onChange={handleEditorChange}
-        className="min-h-[200px]"
-        onMoreClick={
-          !replyingToEmail?.quotedContentHtml || showFullContent
-            ? undefined
-            : showExpandedContent
-        }
+    >
+      <ComposeHeaderFields
+        isComposeWindow={isComposeWindow}
+        isInlineReply={isInlineReply}
+        replyingToEmail={replyingToEmail}
+        fromAccounts={fromAccounts}
+        accountProvider={accountProvider}
+        selectedEmailAccountId={selectedEmailAccountId}
+        onSelectEmailAccount={onSelectEmailAccount}
+        sendingAddress={sendingAddress}
+        sendAsAddresses={sendAsAddresses}
+        selectedSendAs={selectedSendAs}
+        sendAsDisabled={!editorReady}
+        onChangeSendAs={changeSendAs}
+        recipients={{ to: watch("to"), cc: watch("cc"), bcc: watch("bcc") }}
+        onRecipientsChange={(field, recipients) => setValue(field, recipients)}
+        pendingRecipientsRef={pendingRecipientsRef}
+        onPendingRecipientChange={updatePendingRecipient}
+        focusRecipientField={focusRecipientField}
+        // Inline replies hide the subject, so a required one would block send
+        // with no visible error when the thread or draft has none.
+        subjectRegisterProps={register("subject", { required: !isInlineReply })}
+        subjectError={errors.subject}
+        popOutButton={popOutButton}
       />
 
-      <div className="flex items-center justify-between">
-        <Button type="submit" disabled={isSubmitting}>
-          {isSubmitting && <ButtonLoader />}
-          Send
-          <CommandShortcut className="ml-2">{symbol}+Enter</CommandShortcut>
-        </Button>
+      <EmailEditor
+        placeholder={isInlineReply ? "" : t`Write a message…`}
+        appearance={isComposeWindow || isInlineReply ? "seamless" : "contained"}
+        autofocus={!focusRecipientField}
+        onSlashKeyDown={onSlashKeyDown}
+        onSlashTrigger={onSlashTrigger}
+        ref={editorRef}
+        initialHtml={initialDraft.editableHtml}
+        mode={initialDraft.mode}
+        onStateChange={handleEditorStateChange}
+        onImageFiles={(files) => {
+          addFiles(files, "inline").catch(() =>
+            toastError({ description: t`The image could not be read.` }),
+          );
+        }}
+        preservedBlocks={preservedBlocks}
+        resolveRemoteImages={resolveRemoteImages}
+      />
 
-        {onDiscard && (
-          <Button
-            type="button"
-            variant="secondary"
-            size="icon"
-            disabled={isSubmitting}
-            onClick={onDiscard}
-          >
-            <TrashIcon className="h-4 w-4" />
-            <span className="sr-only">Discard</span>
-          </Button>
+      <SendWarningsDialog
+        warnings={sendWarnings}
+        onDismiss={dismissSendWarnings}
+        onSendAnyway={sendDespiteWarnings}
+      />
+      {submissionError && (
+        <p
+          role="alert"
+          className={cn(
+            "text-destructive text-sm",
+            isComposeWindow && "shrink-0 px-4",
+          )}
+        >
+          {submissionError}
+        </p>
+      )}
+      <ComposeAttachmentList
+        attachments={attachments}
+        forwardedAttachments={forwardedAttachments}
+        isComposeWindow={isComposeWindow}
+        onRemove={removeAttachment}
+      />
+
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2",
+          isComposeWindow && "shrink-0 px-4 py-2",
         )}
+      >
+        <div className="flex flex-wrap items-center gap-1">
+          <Tooltip
+            shortcuts={onMarkDone ? ["send", "sendAndMarkDone"] : ["send"]}
+            showShortcutLabels={!!onMarkDone}
+          >
+            <Button disabled={isSubmitting} type="submit" variant="gradient">
+              {isSubmitting && <ButtonLoader />}
+              <Trans>Send</Trans>
+            </Button>
+          </Tooltip>
+          <button
+            aria-hidden
+            hidden
+            ref={sendAndMarkDoneButtonRef}
+            tabIndex={-1}
+            type="submit"
+          />
+          {canScheduleDelivery && (
+            <DeliveryOptions
+              ref={deliveryOptionsRef}
+              sendAt={sendAt}
+              remindAt={remindAt}
+              disabled={isSubmitting}
+              onSendAtChange={handleSendAtChange}
+              onRemindAtChange={handleRemindAtChange}
+              shortcutOwnerId={shortcutOwnerId}
+            />
+          )}
+        </div>
+
+        <div className="flex items-center gap-0.5 text-muted-foreground">
+          {snippetToolbar}
+          <ComposeSignaturePicker
+            signatures={signatures}
+            selectedId={signatureId}
+            disabled={isSubmitting || !editorReady}
+            onSelect={(signature) => {
+              if (
+                editorRef.current?.replaceSignature(
+                  withSentWithFooter(
+                    signature.signatureHtml,
+                    sentWithFooterHtml,
+                  ),
+                )
+              )
+                setSignatureId(signature.id);
+            }}
+          />
+          <VoiceInput
+            onInsert={(text) => {
+              editorRef.current?.insertText(
+                text.endsWith(" ") ? text : `${text} `,
+              );
+            }}
+            onSend={(text) => {
+              editorRef.current?.insertText(
+                text.endsWith(" ") ? text : `${text} `,
+              );
+            }}
+          />
+          <input
+            className="hidden"
+            data-testid="compose-attachments-input"
+            multiple
+            onChange={handleFileInput("attachment")}
+            ref={attachmentInputRef}
+            type="file"
+          />
+          <Tooltip shortcuts={["attachFiles"]}>
+            <Button
+              aria-label={t`Attach files`}
+              className="hover:bg-transparent"
+              disabled={isSubmitting}
+              onClick={() => attachmentInputRef.current?.click()}
+              size="icon"
+              type="button"
+              variant="ghostMuted"
+            >
+              <PaperclipIcon className="size-4" />
+            </Button>
+          </Tooltip>
+          <input
+            accept={EMAIL_INLINE_IMAGE_MIME_TYPES.join(",")}
+            className="hidden"
+            data-testid="compose-inline-image-input"
+            multiple
+            onChange={handleFileInput("inline")}
+            ref={inlineImageInputRef}
+            type="file"
+          />
+          <Button
+            aria-label={t`Insert inline images`}
+            className="hover:bg-transparent"
+            disabled={isSubmitting}
+            onClick={() => inlineImageInputRef.current?.click()}
+            size="icon"
+            type="button"
+            variant="ghostMuted"
+          >
+            <ImageIcon className="size-4" />
+          </Button>
+          {onDiscard && (
+            <Tooltip shortcuts={["discardDraft"]}>
+              <Button
+                aria-label={t`Discard draft`}
+                className="hover:bg-transparent"
+                disabled={isSubmitting || isDiscarding}
+                onClick={handleDiscard}
+                size="icon"
+                type="button"
+                variant="ghostMuted"
+              >
+                <TrashIcon className="size-4" />
+              </Button>
+            </Tooltip>
+          )}
+        </div>
       </div>
+      {providerAutosaveError && (
+        <p role="alert" className="text-xs text-destructive">
+          {providerAutosaveError}
+        </p>
+      )}
+      {localDraftIdentity && draftSaveError && (
+        <p role="alert" className="text-xs text-destructive">
+          {draftSaveError}
+        </p>
+      )}
     </form>
   );
-};
+}
 
-function getReplyToEmailPayload(
-  replyingToEmail:
-    | Pick<
-        ReplyingToEmail,
-        "threadId" | "headerMessageId" | "references" | "messageId"
-      >
-    | undefined,
-): SendEmailBody["replyToEmail"] | undefined {
-  const threadId = replyingToEmail?.threadId?.trim();
-  const headerMessageId = replyingToEmail?.headerMessageId?.trim();
+function isShortcutForForm(
+  event: KeyboardEvent | undefined,
+  form: HTMLFormElement | null,
+  shortcutOwnerId: string,
+) {
+  if (!(event?.target instanceof Node)) return false;
+  if (form?.contains(event.target)) return true;
+  if (!(event.target instanceof Element)) return false;
 
-  if (!threadId || !headerMessageId) return;
-
-  return {
-    threadId,
-    headerMessageId,
-    ...(replyingToEmail?.references
-      ? { references: replyingToEmail.references }
-      : {}),
-    ...(replyingToEmail?.messageId
-      ? { messageId: replyingToEmail.messageId }
-      : {}),
-  };
+  return (
+    event.target
+      .closest("[data-compose-shortcut-owner]")
+      ?.getAttribute("data-compose-shortcut-owner") === shortcutOwnerId
+  );
 }

@@ -25,6 +25,7 @@ vi.mock("@/providers/EmailAccountProvider", () => ({
 
 vi.mock("@/components/assistant-chat/email-lookup-context", () => ({
   useEmailLookup: () => mockUseEmailLookup(),
+  useKnownThreadIds: () => null,
 }));
 
 vi.mock("@/components/Toast", () => ({
@@ -399,8 +400,8 @@ describe("AssistantInlineEmailResponse", () => {
     );
 
     expect(screen.getByText("Label as 'Support'")).toBeTruthy();
-    expect(screen.getByText("Notify via Slack")).toBeTruthy();
-    expect(screen.queryByText("Notify via chat app")).toBeNull();
+    expect(screen.getByText("Notify on Slack")).toBeTruthy();
+    expect(screen.queryByText("Notify on chat app")).toBeNull();
   });
 
   it("renders structured draft and mark-read actions in rule suggestions", () => {

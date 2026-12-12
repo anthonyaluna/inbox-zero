@@ -1,5 +1,6 @@
 import { vi } from "vitest";
 import type { EmailProvider } from "@/utils/email/types";
+import { getGmailDefaultLabelColor } from "@/utils/label";
 import type { ParsedMessage } from "@/utils/types";
 
 /**
@@ -49,6 +50,7 @@ export function createMockEmailProvider(
     // Message operations
     getMessage: vi.fn().mockResolvedValue(defaultMessage),
     getMessageByRfc822MessageId: vi.fn().mockResolvedValue(null),
+    getMessageSource: vi.fn().mockResolvedValue(Buffer.from("")),
     getMessagesBatch: vi.fn().mockResolvedValue([defaultMessage]),
     getOriginalMessage: vi.fn().mockResolvedValue(null),
 
@@ -65,7 +67,6 @@ export function createMockEmailProvider(
     getThreadsWithLabel: vi.fn().mockResolvedValue([]),
     getThreadsWithParticipant: vi.fn().mockResolvedValue([]),
     getThreadsFromSenderWithSubject: vi.fn().mockResolvedValue([]),
-    getPreviousConversationMessages: vi.fn().mockResolvedValue([]),
     getLatestMessageFromThreadSnapshot: vi
       .fn()
       .mockResolvedValue(defaultMessage),
@@ -90,6 +91,8 @@ export function createMockEmailProvider(
     searchMessages: vi
       .fn()
       .mockResolvedValue({ messages: [], nextPageToken: undefined }),
+    searchContacts: vi.fn().mockResolvedValue([]),
+    getContactPhotos: vi.fn().mockResolvedValue({}),
     getMessagesFromSender: vi
       .fn()
       .mockResolvedValue({ messages: [], nextPageToken: undefined }),
@@ -102,10 +105,13 @@ export function createMockEmailProvider(
     getLabelById: vi.fn().mockResolvedValue(null),
     getLabelByName: vi.fn().mockResolvedValue(null),
     getFolders: vi.fn().mockResolvedValue([]),
+    getFolderCounts: vi.fn().mockResolvedValue([]),
     createLabel: vi
       .fn()
       .mockResolvedValue({ id: "label-123", name: "Test Label", type: "user" }),
     deleteLabel: vi.fn().mockResolvedValue(undefined),
+    getDefaultLabelColor: vi.fn(getGmailDefaultLabelColor),
+    updateLabel: vi.fn().mockResolvedValue(undefined),
     getOrCreateInboxZeroLabel: vi
       .fn()
       .mockResolvedValue({ id: "iz-label", name: "Inbox Zero", type: "user" }),
@@ -118,12 +124,17 @@ export function createMockEmailProvider(
       failedThreadIds: [],
     }),
     archiveMessage: vi.fn().mockResolvedValue(undefined),
+    archiveMessages: vi.fn().mockResolvedValue(undefined),
+    unarchiveMessages: vi.fn().mockResolvedValue(undefined),
+    trashMessages: vi.fn().mockResolvedValue(undefined),
+    untrashMessages: vi.fn().mockResolvedValue(undefined),
     trashThread: vi.fn().mockResolvedValue(undefined),
     unarchiveThread: vi.fn().mockResolvedValue(undefined),
     markSpam: vi.fn().mockResolvedValue(undefined),
     starMessage: vi.fn().mockResolvedValue(undefined),
     markRead: vi.fn().mockResolvedValue(undefined),
     markReadThread: vi.fn().mockResolvedValue(undefined),
+    markMessagesReadState: vi.fn().mockResolvedValue(undefined),
     moveThreadToFolder: vi.fn().mockResolvedValue(undefined),
 
     // Labeling
@@ -134,16 +145,17 @@ export function createMockEmailProvider(
     // Drafts and sending
     draftEmail: vi.fn().mockResolvedValue({ draftId: "draft-123" }),
     getDraft: vi.fn().mockResolvedValue(null),
-    deleteDraft: vi.fn().mockResolvedValue(undefined),
+    getDraftReferenceForMessage: vi.fn().mockResolvedValue(null),
+    deleteDraft: vi.fn().mockResolvedValue(true),
     createDraft: vi.fn().mockResolvedValue({ id: "draft-new" }),
     updateDraft: vi.fn().mockResolvedValue(undefined),
     sendDraft: vi.fn().mockResolvedValue({ messageId: "msg-sent" }),
-    replyToEmail: vi.fn().mockResolvedValue(undefined),
-    sendEmail: vi.fn().mockResolvedValue(undefined),
+    replyToEmail: vi.fn().mockResolvedValue({ messageId: "msg-sent" }),
+    sendEmail: vi.fn().mockResolvedValue({ messageId: "msg-sent" }),
     sendEmailWithHtml: vi
       .fn()
       .mockResolvedValue({ messageId: "msg-new", threadId: "thread-new" }),
-    forwardEmail: vi.fn().mockResolvedValue(undefined),
+    forwardEmail: vi.fn().mockResolvedValue({ messageId: "msg-sent" }),
 
     // Bulk operations
     bulkArchiveFromSenders: vi.fn().mockResolvedValue(undefined),
@@ -152,6 +164,7 @@ export function createMockEmailProvider(
 
     // Filters
     getFiltersList: vi.fn().mockResolvedValue([]),
+    getForwardingAddresses: vi.fn().mockResolvedValue([]),
     createFilter: vi.fn().mockResolvedValue({ status: 200 }),
     deleteFilter: vi.fn().mockResolvedValue({ status: 200 }),
     createAutoArchiveFilter: vi.fn().mockResolvedValue({ status: 200 }),
@@ -167,6 +180,7 @@ export function createMockEmailProvider(
     isReplyInThread: vi.fn().mockReturnValue(false),
     isSentMessage: vi.fn().mockReturnValue(false),
     getOrCreateFolderIdByName: vi.fn().mockResolvedValue("folder-123"),
+    getSendAsAddresses: vi.fn().mockResolvedValue([]),
     getSignatures: vi.fn().mockResolvedValue([]),
     getInboxStats: vi.fn().mockResolvedValue({ total: 0, unread: 0 }),
 

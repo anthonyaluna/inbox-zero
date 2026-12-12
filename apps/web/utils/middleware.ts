@@ -2,18 +2,35 @@ import { ZodError } from "zod";
 import { type NextRequest, NextResponse, after } from "next/server";
 import { randomUUID } from "node:crypto";
 import * as Sentry from "@sentry/nextjs";
-import { captureException, checkCommonErrors, SafeError } from "@/utils/error";
+import {
+  captureException,
+  checkCommonErrors,
+  isInvalidGrantError,
+  SafeError,
+} from "@/utils/error";
+import {
+  isPublicApiPath,
+  publicApiErrorFromUnknown,
+  publicApiErrorResponse,
+} from "@/utils/public-api-error";
 import { env } from "@/env";
 import { logErrorToPosthog } from "@/utils/error.server";
 import { createScopedLogger, type Logger } from "@/utils/logger";
+import { parseClientVersionHeader } from "@/utils/client-version";
+import { MAIL_CLIENT_HEADER } from "@inboxzero/mail-core/protocol/mail-http";
 import { flushLoggerSafely } from "@/utils/logger-flush";
 import { auth } from "@/utils/auth";
 import { getEmailAccount } from "@/utils/redis/account-validation";
 import { getCallerEmailAccount } from "@/utils/organizations/access";
-import { recordRateLimitFromApiError } from "@/utils/email/rate-limit";
+import {
+  getEmailProviderRateLimitState,
+  getProviderRateLimitRetryAfterSeconds,
+  recordRateLimitFromApiError,
+} from "@/utils/email/rate-limit";
 import { isProviderRateLimitModeError } from "@/utils/email/rate-limit-mode-error";
 import {
   EMAIL_ACCOUNT_HEADER,
+  EMAIL_ACCOUNT_ID_REQUIRED_ERROR,
   MICROSOFT_AUTH_EXPIRED_ERROR_CODE,
   NO_REFRESH_TOKEN_ERROR_CODE,
 } from "@/utils/config";
@@ -45,7 +62,7 @@ export interface RequestWithLogger extends NextRequest {
 
 // Extended request type with validated account info
 export interface RequestWithAuth extends RequestWithLogger {
-  auth: { userId: string };
+  auth: { userId: string; emailOtp?: boolean };
 }
 
 export interface RequestWithEmailAccount extends RequestWithLogger {
@@ -79,9 +96,13 @@ function withMiddleware<T extends NextRequest>(
 ): NextHandler {
   return async (req, context) => {
     const requestId = getRequestId(req.headers.get("x-request-id"));
+    const clientVersion = parseClientVersionHeader(
+      req.headers.get(MAIL_CLIENT_HEADER),
+    );
     const baseLogger = createScopedLogger(scope || "api").with({
       requestId,
-      url: req.url,
+      url: getRequestPath(req),
+      ...(clientVersion ? { clientVersion } : {}),
     });
     const requestTimer =
       options?.requestTiming !== undefined
@@ -135,8 +156,21 @@ function withMiddleware<T extends NextRequest>(
             throw error;
           }
 
+          const requestPath = getRequestPath(requestForError);
+          const publicApiRequest = isPublicApiPath(
+            new URL(requestForError.url).pathname,
+          );
+
           if (error instanceof SafeError) {
             if (error.message === "No refresh token") {
+              if (publicApiRequest) {
+                return publicApiErrorResponse({
+                  status: 401,
+                  code: "UNAUTHORIZED",
+                  message: "Authorization required. Please grant permissions.",
+                });
+              }
+
               return NextResponse.json(
                 {
                   error: "Authorization required. Please grant permissions.",
@@ -148,6 +182,16 @@ function withMiddleware<T extends NextRequest>(
             }
 
             if (error.message.includes("Microsoft authorization has expired")) {
+              if (publicApiRequest) {
+                return publicApiErrorResponse({
+                  status: 401,
+                  code: "UNAUTHORIZED",
+                  message:
+                    error.safeMessage ||
+                    "Microsoft authorization has expired. Please reconnect.",
+                });
+              }
+
               return NextResponse.json(
                 {
                   error: error.safeMessage,
@@ -165,19 +209,18 @@ function withMiddleware<T extends NextRequest>(
             if (!env.DISABLE_LOG_ZOD_ERRORS) {
               reqLogger.error("Zod validation error", { error });
             }
+            if (publicApiRequest) {
+              return publicApiErrorFromUnknown(error);
+            }
             return NextResponse.json(
               { error: { issues: error.issues }, isKnownError: true },
               { status: 400 },
             );
           }
 
-          const apiError = checkCommonErrors(
-            error,
-            requestForError.url,
-            reqLogger,
-          );
+          const apiError = checkCommonErrors(error, requestPath, reqLogger);
           if (apiError) {
-            await recordRateLimitFromApiError({
+            const rateLimitProvider = await recordRateLimitFromApiError({
               apiErrorType: apiError.type,
               error,
               emailAccountId: getEmailAccountId(requestForError),
@@ -187,15 +230,36 @@ function withMiddleware<T extends NextRequest>(
 
             await logErrorToPosthog(
               "api",
-              requestForError.url,
+              requestPath,
               apiError.type,
               "unknown",
               reqLogger,
             ); // TODO: add emailAccountId
 
+            const retryAfterSeconds = rateLimitProvider
+              ? getProviderRateLimitRetryAfterSeconds({
+                  error,
+                  provider: rateLimitProvider,
+                })
+              : undefined;
+            const headers = retryAfterSeconds
+              ? { "Retry-After": String(retryAfterSeconds) }
+              : undefined;
+
+            if (publicApiRequest) {
+              return publicApiErrorResponse({
+                status: apiError.code,
+                message: apiError.message || "Request failed",
+                headers,
+              });
+            }
+
             return NextResponse.json(
               { error: apiError.message, isKnownError: true },
-              { status: apiError.code },
+              {
+                status: apiError.code,
+                headers,
+              },
             );
           }
 
@@ -204,6 +268,10 @@ function withMiddleware<T extends NextRequest>(
           }
 
           if (error instanceof SafeError) {
+            if (publicApiRequest) {
+              return publicApiErrorFromUnknown(error);
+            }
+
             return NextResponse.json(
               { error: error.safeMessage, isKnownError: true },
               { status: getSafeErrorStatusCode(error.statusCode) },
@@ -226,7 +294,17 @@ function withMiddleware<T extends NextRequest>(
                 : undefined,
             stack: error instanceof Error ? error.stack : undefined,
           });
-          captureException(error, { extra: { url: requestForError.url } });
+          captureException(error, {
+            extra: { url: requestPath },
+          });
+
+          if (publicApiRequest) {
+            return publicApiErrorResponse({
+              status: 500,
+              code: "INTERNAL_ERROR",
+              message: "An unexpected error occurred",
+            });
+          }
 
           return NextResponse.json(
             { error: "An unexpected error occurred" },
@@ -285,7 +363,10 @@ async function authMiddleware(
   }
 
   const authReq = req as RequestWithAuth;
-  authReq.auth = { userId: session.user.id };
+  authReq.auth = {
+    userId: session.user.id,
+    ...(session.session?.emailOtp ? { emailOtp: true } : {}),
+  };
 
   authReq.logger = baseLogger.with({ userId: session.user.id });
   setAuditContext({ actorType: "user", userId: session.user.id });
@@ -314,7 +395,7 @@ async function emailAccountMiddleware(
 
   if (!emailAccountId) {
     return NextResponse.json(
-      { error: "Email account ID is required", isKnownError: true },
+      { error: EMAIL_ACCOUNT_ID_REQUIRED_ERROR, isKnownError: true },
       { status: 403 },
     );
   }
@@ -364,7 +445,10 @@ async function emailAccountMiddleware(
                 },
               },
             },
-            select: { allowOrgAdminAnalytics: true },
+            select: {
+              allowOrgAdminAnalytics: true,
+              emailAccount: { select: { email: true } },
+            },
           }),
       });
 
@@ -381,17 +465,9 @@ async function emailAccountMiddleware(
         );
       }
 
-      const targetEmailAccount = await runTimedMiddlewareStep({
-        logger: emailAccountLogger,
-        step: "resolve-org-admin-target-account",
-        operation: () =>
-          prisma.emailAccount.findUnique({
-            where: { id: emailAccountId },
-            select: { email: true },
-          }),
-      });
+      const targetEmail = targetMember.emailAccount?.email;
 
-      if (targetEmailAccount) {
+      if (targetEmail) {
         setAuditContext({
           actorType: "admin",
           emailAccountId,
@@ -402,11 +478,11 @@ async function emailAccountMiddleware(
         emailAccountReq.auth = {
           userId,
           emailAccountId,
-          email: targetEmailAccount.email,
+          email: targetEmail,
         };
         emailAccountReq.logger = emailAccountLogger.with({
           isOrgAdmin: true,
-          email: targetEmailAccount.email,
+          email: targetEmail,
         });
         return emailAccountReq;
       }
@@ -445,31 +521,74 @@ async function emailAccountMiddleware(
 async function emailProviderMiddleware(
   req: NextRequest,
 ): Promise<RequestWithEmailProvider | Response> {
-  // First run email account middleware
-  const emailAccountReq = await emailAccountMiddleware(req);
-  if (emailAccountReq instanceof Response) return emailAccountReq;
+  const authReq = await authMiddleware(req);
+  if (authReq instanceof Response) return authReq;
 
-  const { userId, emailAccountId } = emailAccountReq.auth;
+  const userId = authReq.auth.userId;
+  const emailAccountId = req.headers.get(EMAIL_ACCOUNT_HEADER);
+
+  if (!emailAccountId) {
+    return NextResponse.json(
+      { error: EMAIL_ACCOUNT_ID_REQUIRED_ERROR, isKnownError: true },
+      { status: 403 },
+    );
+  }
+
+  const middlewareLogger = authReq.logger.with({ emailAccountId });
   const middlewareStartTime = Date.now();
+  let emailAccountLogger = middlewareLogger;
 
   try {
-    const emailAccount = await runTimedMiddlewareStep({
-      logger: emailAccountReq.logger,
+    // Validate account ownership, load narrow account + OAuth tokens, and check
+    // Redis rate-limit state in a single parallel round-trip instead of 4
+    // sequential hops.
+    const [email, emailAccount, rateLimitState] = await runTimedMiddlewareStep({
+      logger: middlewareLogger,
       step: "load-email-account-provider",
       operation: () =>
-        prisma.emailAccount.findUnique({
-          where: {
-            id: emailAccountId,
-            userId, // ensure it belongs to the user
-          },
-          include: {
-            account: {
-              select: {
-                provider: true,
+        Promise.all([
+          getEmailAccount({ userId, emailAccountId }),
+          prisma.emailAccount.findUnique({
+            where: {
+              id: emailAccountId,
+              userId, // ensure it belongs to the user
+            },
+            select: {
+              id: true,
+              account: {
+                select: {
+                  provider: true,
+                  access_token: true,
+                  refresh_token: true,
+                  expires_at: true,
+                  scope: true,
+                },
               },
             },
-          },
-        }),
+          }),
+          getEmailProviderRateLimitState({
+            emailAccountId,
+            logger: middlewareLogger,
+          }),
+        ]),
+    });
+
+    emailAccountLogger = middlewareLogger.with({ email });
+
+    if (!email) {
+      emailAccountLogger.error("Invalid email account ID");
+      return NextResponse.json(
+        { error: "Invalid account ID", isKnownError: true },
+        { status: 403 },
+      );
+    }
+
+    Sentry.setTag("emailAccountId", emailAccountId);
+    Sentry.setUser({ id: userId, email });
+    setAuditContext({
+      actorType: "email_account",
+      emailAccountId,
+      userId,
     });
 
     if (!emailAccount) {
@@ -479,34 +598,54 @@ async function emailProviderMiddleware(
       );
     }
 
+    const providerReq = authReq as RequestWithEmailProvider;
+    providerReq.auth = { userId, emailAccountId, email };
+    providerReq.logger = emailAccountLogger;
+
+    const hasTokens =
+      emailAccount.account.access_token !== undefined ||
+      emailAccount.account.refresh_token !== undefined;
+    const tokens = hasTokens
+      ? {
+          accessToken: emailAccount.account.access_token,
+          refreshToken: emailAccount.account.refresh_token,
+          expiresAt: emailAccount.account.expires_at?.getTime() ?? null,
+          scope: emailAccount.account.scope,
+        }
+      : undefined;
+
     const provider = await runTimedMiddlewareStep({
-      logger: emailAccountReq.logger,
+      logger: emailAccountLogger,
       step: "create-email-provider",
       operation: () =>
         createEmailProvider({
           emailAccountId: emailAccount.id,
           provider: emailAccount.account.provider,
-          logger: emailAccountReq.logger,
+          logger: emailAccountLogger,
+          ...(tokens ? { tokens } : {}),
+          ...(rateLimitState !== undefined ? { rateLimitState } : {}),
         }),
     });
 
-    const providerReq = emailAccountReq as RequestWithEmailProvider;
-    providerReq.auth = emailAccountReq.auth;
     providerReq.emailProvider = provider;
-    providerReq.logger = emailAccountReq.logger;
 
     return providerReq;
   } catch (error) {
-    emailAccountReq.logger.error("Failed to create email provider", {
+    if (isInvalidGrantError(error)) {
+      throw new SafeError("No refresh token");
+    }
+
+    // Known errors (revoked access, rate-limit mode) are logged where they're
+    // raised, and withMiddleware applies shared error handling.
+    if (error instanceof SafeError || isProviderRateLimitModeError(error)) {
+      throw error;
+    }
+
+    emailAccountLogger.error("Failed to create email provider", {
       error,
       emailAccountId,
       userId,
     });
-
-    // Re-throw known errors so withMiddleware can apply shared error handling.
-    if (error instanceof SafeError || isProviderRateLimitModeError(error)) {
-      throw error;
-    }
 
     return NextResponse.json(
       { error: "Failed to initialize email provider" },
@@ -514,7 +653,7 @@ async function emailProviderMiddleware(
     );
   } finally {
     logSlowMiddlewareTotal({
-      logger: emailAccountReq.logger,
+      logger: emailAccountLogger,
       middleware: "email-provider",
       startedAt: middlewareStartTime,
     });
@@ -689,12 +828,16 @@ function getRequestId(rawRequestId: string | null) {
   return randomUUID();
 }
 
+function getRequestPath(req: NextRequest) {
+  return req.nextUrl.pathname;
+}
+
 function flushLogger(req: NextRequest) {
   const reqWithLogger = req as RequestWithLogger;
   if (reqWithLogger.logger) {
     const loggerToFlush = reqWithLogger.logger;
     after(async () => {
-      await flushLoggerSafely(loggerToFlush, { url: req.url });
+      await flushLoggerSafely(loggerToFlush, { url: getRequestPath(req) });
     });
   }
 }

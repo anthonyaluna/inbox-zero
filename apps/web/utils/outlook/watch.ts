@@ -2,7 +2,8 @@ import type { Client } from "@microsoft/microsoft-graph-client";
 import type { Subscription } from "@microsoft/microsoft-graph-types";
 import { addDays } from "date-fns/addDays";
 import { env } from "@/env";
-import { withOutlookRetry } from "@/utils/outlook/retry";
+import { isNotFoundError } from "@/utils/outlook/errors";
+import { withMicrosoftGraphWriteRetry } from "@/utils/outlook/retry";
 import type { Logger } from "@/utils/logger";
 
 export async function watchOutlook(client: Client, logger: Logger) {
@@ -23,7 +24,7 @@ export async function watchOutlook(client: Client, logger: Logger) {
     clientState: env.MICROSOFT_WEBHOOK_CLIENT_STATE,
   };
 
-  const subscription: Subscription = await withOutlookRetry(
+  const subscription: Subscription = await withMicrosoftGraphWriteRetry(
     () => client.api("/subscriptions").post(subscriptionPayload),
     logger,
   );
@@ -39,8 +40,15 @@ export async function unwatchOutlook(
   subscriptionId: string,
   logger: Logger,
 ) {
-  await withOutlookRetry(
-    () => client.api(`/subscriptions/${subscriptionId}`).delete(),
-    logger,
-  );
+  try {
+    await withMicrosoftGraphWriteRetry(
+      () => client.api(`/subscriptions/${subscriptionId}`).delete(),
+      logger,
+    );
+  } catch (error) {
+    // Graph drops expired or removed subscriptions on its own, so a 404 means
+    // the subscription is already gone, which is what unwatching wants.
+    if (!isNotFoundError(error)) throw error;
+    logger.info("Outlook subscription already removed", { subscriptionId });
+  }
 }

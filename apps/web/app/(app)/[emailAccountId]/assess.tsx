@@ -1,8 +1,6 @@
 "use client";
 
-import { useAction } from "next-safe-action/hooks";
 import { useEffect } from "react";
-import { whitelistInboxZeroAction } from "@/utils/actions/whitelist";
 import {
   analyzeWritingStyleAction,
   assessAction,
@@ -10,35 +8,52 @@ import {
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { useOrgAccess } from "@/hooks/useOrgAccess";
 
+const assessedAccounts: Record<string, boolean> = {};
+const writingStyleAnalyzedAccounts: Record<string, boolean> = {};
+
 export function AssessUser() {
-  const { emailAccountId, provider } = useAccount();
+  const { emailAccountId, emailAccount, isLoading } = useAccount();
   const { isAccountOwner } = useOrgAccess();
-  const { executeAsync: executeAssessAsync } = useAction(
-    assessAction.bind(null, emailAccountId),
-  );
-  const { execute: executeWhitelistInboxZero } = useAction(
-    whitelistInboxZeroAction.bind(null, emailAccountId),
-  );
-  const { execute: executeAnalyzeWritingStyle } = useAction(
-    analyzeWritingStyleAction.bind(null, emailAccountId),
-  );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only run once
   useEffect(() => {
-    // Skip assessment when an admin is viewing someone else's account
-    if (!emailAccountId || !isAccountOwner) return;
-
-    async function assess() {
-      const result = await executeAssessAsync();
-      // no need to run this over and over after the first time
-      if (!result?.data?.skipped && provider !== "microsoft") {
-        executeWhitelistInboxZero();
-      }
+    // Skip assessment when an admin is viewing someone else's account, or while
+    // account metadata is still loading so we don't fire no-op server actions.
+    if (
+      !emailAccountId ||
+      !isAccountOwner ||
+      isLoading ||
+      emailAccount?.id !== emailAccountId
+    ) {
+      return;
     }
 
-    assess();
-    executeAnalyzeWritingStyle();
-  }, [emailAccountId, isAccountOwner]);
+    if (!emailAccount.hasBehaviorProfile && !assessedAccounts[emailAccountId]) {
+      assessedAccounts[emailAccountId] = true;
+      assessAction(emailAccountId)
+        .then((result) => {
+          if (result?.serverError) assessedAccounts[emailAccountId] = false;
+        })
+        .catch(() => {
+          assessedAccounts[emailAccountId] = false;
+        });
+    }
+
+    if (
+      !emailAccount.hasWritingStyle &&
+      !writingStyleAnalyzedAccounts[emailAccountId]
+    ) {
+      writingStyleAnalyzedAccounts[emailAccountId] = true;
+      analyzeWritingStyleAction(emailAccountId)
+        .then((result) => {
+          if (result?.serverError) {
+            writingStyleAnalyzedAccounts[emailAccountId] = false;
+          }
+        })
+        .catch(() => {
+          writingStyleAnalyzedAccounts[emailAccountId] = false;
+        });
+    }
+  }, [emailAccountId, emailAccount, isLoading, isAccountOwner]);
 
   return null;
 }

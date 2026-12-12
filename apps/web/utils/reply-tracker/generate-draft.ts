@@ -12,31 +12,37 @@ import { aiExtractRelevantKnowledge } from "@/utils/ai/knowledge/extract";
 import { stringifyEmail } from "@/utils/stringify-email";
 import { aiExtractFromEmailHistory } from "@/utils/ai/knowledge/extract-from-email-history";
 import type { EmailProvider } from "@/utils/email/types";
-import { renderEmailTextWithSafeLinks } from "@/utils/email/render-safe-links";
+import { buildDraftReplyBody } from "@/utils/email/reply-body";
 import { aiCollectReplyContext } from "@/utils/ai/reply/reply-context-collector";
-import { getOrCreateReferralCode } from "@/utils/referral/referral-code";
-import { generateReferralLink } from "@/utils/referral/referral-link";
-import { renderReferralSignatureHtml } from "@/utils/referral/signature";
 import { aiGetCalendarAvailability } from "@/utils/ai/calendar/availability";
-import { env } from "@/env";
 import { mcpAgent } from "@/utils/ai/mcp/mcp-agent";
 import {
   getMeetingContext,
   formatMeetingContextForPrompt,
 } from "@/utils/meeting-briefs/recipient-context";
+import {
+  getRecordedMeetingContext,
+  formatRecordedMeetingContextForPrompt,
+} from "@/utils/meeting-recorder/reply-context";
 import { DraftReplyConfidence } from "@/generated/prisma/enums";
+import { getSendAsEmails, isSentByUser } from "@/utils/email/send-as";
 import { meetsDraftReplyConfidenceRequirement } from "@/utils/ai/reply/draft-confidence";
 import type { DraftAttribution } from "@/utils/ai/reply/draft-attribution";
 import { selectDraftAttachmentsForRule } from "@/utils/attachments/draft-attachments";
 import type { SelectedAttachment } from "@/utils/attachments/source-schema";
 import { getReplyMemoriesForPrompt } from "@/utils/ai/reply/reply-memory";
 import type { DraftContextMetadata } from "@/utils/ai/reply/draft-context-metadata";
-import { collectSenderReplyExamples } from "@/utils/reply-tracker/sender-reply-examples";
+import {
+  collectSenderReplyExamples,
+  getSenderHistoryMessages,
+} from "@/utils/reply-tracker/sender-reply-examples";
+
+const MAX_HISTORICAL_MESSAGES = 10;
 
 export type DraftGenerationResult = {
   attachments?: SelectedAttachment[];
   draft: string | null;
-  confidence: DraftReplyConfidence;
+  confidence: DraftReplyConfidence | null;
   attribution: DraftAttribution | null;
   draftContextMetadata?: DraftContextMetadata | null;
 };
@@ -78,15 +84,41 @@ export async function fetchMessagesAndGenerateDraftWithConfidenceThreshold(
   minimumConfidence: DraftReplyConfidence,
   selectedRuleId?: string,
 ): Promise<DraftGenerationResult> {
-  const { threadMessages, previousConversationMessages } = testMessage
-    ? { threadMessages: [testMessage], previousConversationMessages: null }
-    : await fetchThreadAndConversationMessages(threadId, client);
+  // Providers return chronological order; sort defensively since drafting
+  // logic breaks silently if messages arrive out of order.
+  const [threadMessages, sendAsEmails] = await Promise.all([
+    testMessage
+      ? [testMessage]
+      : client
+          .getThreadMessages(threadId)
+          .then((messages) => messages.sort(sortByInternalDate("asc"))),
+    getSendAsEmails({
+      provider: client,
+      userEmail: emailAccount.email,
+      logger,
+    }),
+  ]);
+
+  const lastMessage = threadMessages.at(-1);
+  const skipReason =
+    lastMessage &&
+    getNoReplyNeededReason({
+      message: lastMessage,
+      userEmails: [emailAccount.email, ...sendAsEmails],
+      client,
+    });
+  if (skipReason) {
+    logger.info("Skipping draft: no reply needed from the user", {
+      skipReason,
+    });
+    return { draft: null, confidence: null, attribution: null };
+  }
 
   const { draft, confidence, attribution, attachments, draftContextMetadata } =
     await generateDraftContent(
       emailAccount,
+      sendAsEmails,
       threadMessages,
-      previousConversationMessages,
       client,
       logger,
       minimumConfidence,
@@ -103,37 +135,11 @@ export async function fetchMessagesAndGenerateDraftWithConfidenceThreshold(
     };
   }
 
-  const emailAccountWithSignatures = await prisma.emailAccount.findUnique({
-    where: { id: emailAccount.id },
-    select: {
-      allowHiddenAiDraftLinks: true,
-      includeReferralSignature: true,
-      signature: true,
-    },
+  const finalResult = await buildDraftReplyBody({
+    text: draft,
+    emailAccountId: emailAccount.id,
+    userId: emailAccount.userId,
   });
-
-  // Escape untrusted AI output, but preserve sanitized links so drafts can
-  // include clickable URLs without allowing arbitrary HTML rendering.
-  let finalResult = renderEmailTextWithSafeLinks(draft, {
-    allowHiddenLinks:
-      emailAccountWithSignatures?.allowHiddenAiDraftLinks ?? false,
-  });
-
-  if (emailAccountWithSignatures?.signature) {
-    finalResult = `${finalResult}\n\n${emailAccountWithSignatures.signature}`;
-  }
-
-  if (
-    !env.NEXT_PUBLIC_DISABLE_REFERRAL_SIGNATURE &&
-    emailAccountWithSignatures?.includeReferralSignature
-  ) {
-    const referralSignature = await getOrCreateReferralCode(
-      emailAccount.userId,
-    );
-    const referralLink = generateReferralLink(referralSignature.code);
-    const htmlSignature = renderReferralSignatureHtml(referralLink);
-    finalResult = `${finalResult}\n\n${htmlSignature}`;
-  }
 
   return {
     draft: finalResult,
@@ -144,36 +150,10 @@ export async function fetchMessagesAndGenerateDraftWithConfidenceThreshold(
   };
 }
 
-/**
- * Fetches thread messages and previous conversation messages
- */
-async function fetchThreadAndConversationMessages(
-  threadId: string,
-  client: EmailProvider,
-): Promise<{
-  threadMessages: ParsedMessage[];
-  previousConversationMessages: ParsedMessage[] | null;
-}> {
-  // Normalize provider-specific ordering (Outlook returns newest-first).
-  // Downstream drafting logic expects chronological order (oldest -> newest).
-  const threadMessages = (await client.getThreadMessages(threadId)).sort(
-    sortByInternalDate("asc"),
-  );
-  const previousConversationMessages =
-    await client.getPreviousConversationMessages(
-      threadMessages.map((msg) => msg.id),
-    );
-
-  return {
-    threadMessages,
-    previousConversationMessages,
-  };
-}
-
 async function generateDraftContent(
   emailAccount: EmailAccountWithAI,
+  sendAsEmails: string[],
   threadMessages: ParsedMessage[],
-  previousConversationMessages: ParsedMessage[] | null,
   emailProvider: EmailProvider,
   logger: Logger,
   minimumConfidence: DraftReplyConfidence,
@@ -232,6 +212,26 @@ async function generateDraftContent(
     }),
   }));
 
+  const senderEmail = extractEmailAddress(lastMessage.headers.from);
+  const senderHistoryPromise = getSenderHistoryMessages({
+    emailAccount,
+    emailProvider,
+    senderEmail,
+    currentThreadId: lastMessage.threadId,
+    logger,
+  });
+  const historicalMessagesPromise = senderHistoryPromise.then((history) =>
+    history.slice(0, MAX_HISTORICAL_MESSAGES).map((msg) =>
+      getEmailForLLM(msg, {
+        maxLength: 1000,
+        extractReply: true,
+        removeForwarded: false,
+        includeLinkUrls: true,
+        includeImageAltText: true,
+      }),
+    ),
+  );
+
   // 1. Get knowledge base entries
   const knowledgeBase = await prisma.knowledge.findMany({
     where: { emailAccountId: emailAccount.id },
@@ -244,26 +244,6 @@ async function generateDraftContent(
     messages[messages.length - 1],
     10_000,
   );
-  const currentMessageIds = new Set(threadMessages.map((msg) => msg.id));
-  const historicalMessagesForLLM = previousConversationMessages
-    ?.filter((msg) => !currentMessageIds.has(msg.id))
-    .map((msg) =>
-      getEmailForLLM(msg, {
-        maxLength: 1000,
-        extractReply: true,
-        removeForwarded: false,
-        includeLinkUrls: true,
-        includeImageAltText: true,
-      }),
-    );
-  const senderEmail = extractEmailAddress(lastMessage.headers.from);
-
-  if (historicalMessagesForLLM?.length) {
-    logger.info("Fetching historical messages from sender");
-    logger.trace("Fetching historical messages from sender", {
-      sender: lastMessage.headers.from,
-    });
-  }
   const attachmentSelectionPromise = selectedRuleId
     ? selectDraftAttachmentsForRule({
         emailAccount,
@@ -302,6 +282,15 @@ async function generateDraftContent(
           activeBookingLinks[0]?.minimumNoticeMinutes ?? undefined,
       }),
   );
+  // Other To/CC recipients, used for privacy filtering of meeting context:
+  // only meetings where ALL recipients were attendees are included.
+  const userEmails = new Set(
+    [emailAccount.email, ...sendAsEmails].map((email) => email.toLowerCase()),
+  );
+  const additionalRecipients = [
+    ...extractEmailAddresses(lastMessage.headers.to),
+    ...extractEmailAddresses(lastMessage.headers.cc ?? ""),
+  ].filter((email) => !userEmails.has(email.toLowerCase()));
   const [
     knowledgeResult,
     replyMemorySelection,
@@ -311,6 +300,7 @@ async function generateDraftContent(
     emailAccountSettings,
     mcpResult,
     upcomingMeetings,
+    recordedMeetings,
     emailHistorySummary,
     attachmentSelection,
     activeBookingLinks,
@@ -343,33 +333,34 @@ async function generateDraftContent(
     getMeetingContext({
       emailAccountId: emailAccount.id,
       recipientEmail: senderEmail,
-      // extract all other recipients (To, CC) for privacy filtering
-      // only meetings where ALL recipients were attendees will be included
-      additionalRecipients: [
-        ...extractEmailAddresses(lastMessage.headers.to),
-        ...extractEmailAddresses(lastMessage.headers.cc ?? ""),
-      ].filter(
-        (email) => email.toLowerCase() !== emailAccount.email.toLowerCase(),
-      ),
+      additionalRecipients,
       logger,
     }),
-    historicalMessagesForLLM?.length
-      ? aiExtractFromEmailHistory({
-          currentThreadMessages: messages,
-          historicalMessages: historicalMessagesForLLM,
-          emailAccount,
-          logger,
-        })
-      : Promise.resolve(null),
+    getRecordedMeetingContext({
+      emailAccountId: emailAccount.id,
+      recipientEmail: senderEmail,
+      additionalRecipients,
+      logger,
+    }),
+    historicalMessagesPromise.then((historicalMessages) =>
+      historicalMessages.length
+        ? aiExtractFromEmailHistory({
+            currentThreadMessages: messages,
+            historicalMessages,
+            emailAccount,
+            logger,
+          })
+        : null,
+    ),
     attachmentSelectionPromise,
     activeBookingLinksPromise,
-    collectSenderReplyExamples({
-      emailAccount,
-      emailProvider,
-      senderEmail,
-      currentMessageIds,
-      logger,
-    }),
+    senderHistoryPromise.then((senderHistoryMessages) =>
+      collectSenderReplyExamples({
+        emailProvider,
+        senderEmail,
+        senderHistoryMessages,
+      }),
+    ),
   ]);
   const {
     content: replyMemoryContent,
@@ -377,6 +368,10 @@ async function generateDraftContent(
   } = replyMemorySelection;
   const meetingContext = formatMeetingContextForPrompt(
     upcomingMeetings,
+    emailAccount.timezone,
+  );
+  const recordedMeetingContext = formatRecordedMeetingContextForPrompt(
+    recordedMeetings,
     emailAccount.timezone,
   );
   const precedentThreadCount = emailHistoryContext?.relevantEmails.length ?? 0;
@@ -393,7 +388,7 @@ async function generateDraftContent(
     },
     senderHistory: {
       summaryInjected: !!emailHistorySummary,
-      summarySourceMessageCount: historicalMessagesForLLM?.length ?? 0,
+      summarySourceMessageCount: (await historicalMessagesPromise).length,
       precedentThreadsInjected: precedentThreadCount > 0,
       precedentThreadCount,
       sameSenderReplyExamplesInjected: !!senderReplyExamples?.content,
@@ -407,6 +402,10 @@ async function generateDraftContent(
     writingStyle: { custom: !!writingStyle },
     externalTools: { injected: !!mcpResult?.response },
     meetings: { injected: !!meetingContext, count: upcomingMeetings.length },
+    recordedMeetings: {
+      injected: !!recordedMeetingContext,
+      count: recordedMeetings.length,
+    },
     attachments: {
       injected: !!attachmentSelection.attachmentContext,
       selectedCount: attachmentSelection.selectedAttachments.length,
@@ -430,6 +429,7 @@ async function generateDraftContent(
   const { reply, confidence, attribution } = await aiDraftReplyWithConfidence({
     messages,
     emailAccount: { ...emailAccount, bookingLinks: activeBookingLinks },
+    sendAsEmails,
     knowledgeBaseContent: knowledgeResult?.relevantContent || null,
     replyMemoryContent,
     emailHistorySummary,
@@ -441,6 +441,7 @@ async function generateDraftContent(
     hasConfiguredSignature: !!emailAccountSettings?.signature?.trim(),
     mcpContext: mcpResult?.response || null,
     meetingContext,
+    recordedMeetingContext,
     attachmentContext: attachmentSelection.attachmentContext,
   });
 
@@ -526,4 +527,29 @@ async function generateDraftContent(
       ? { attachments: attachmentSelection.selectedAttachments }
       : {}),
   };
+}
+
+function getNoReplyNeededReason({
+  message,
+  userEmails,
+  client,
+}: {
+  message: ParsedMessage;
+  userEmails: string[];
+  client: EmailProvider;
+}): "sent_by_user" | "user_only_cc" | null {
+  const ownEmails = new Set(userEmails.map((email) => email.toLowerCase()));
+  const isOwn = (email: string) => ownEmails.has(email.toLowerCase());
+
+  if (isSentByUser({ message, userEmails, provider: client })) {
+    return "sent_by_user";
+  }
+
+  const addressedToUser = extractEmailAddresses(message.headers.to).some(isOwn);
+  const copiedUser = extractEmailAddresses(message.headers.cc ?? "").some(
+    isOwn,
+  );
+  if (copiedUser && !addressedToUser) return "user_only_cc";
+
+  return null;
 }

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { subDays } from "date-fns/subDays";
 import { subHours } from "date-fns/subHours";
-import { sendSummaryEmail } from "@inboxzero/resend";
+import { sendSummaryEmail } from "@inboxzero/transactional-email";
 import { withEmailAccount, withError } from "@/utils/middleware";
 import { env } from "@/env";
 import { isAuthorizedCronOrInternalRequest } from "@/utils/cron";
@@ -10,13 +11,16 @@ import prisma from "@/utils/prisma";
 import {
   ActionType,
   ExecutedRuleStatus,
+  GroupItemType,
   ScheduledActionStatus,
   SystemType,
-  ThreadTrackerType,
 } from "@/generated/prisma/enums";
 import type { Logger } from "@/utils/logger";
 import { decodeSnippet } from "@/utils/gmail/decode";
 import { createUnsubscribeToken } from "@/utils/unsubscribe";
+import { extractEmailAddress } from "@/utils/email";
+import { normalizeGroupItemValue } from "@/utils/group/group-item";
+import { getEmailSearchUrl, getEmailUrlForMessage } from "@/utils/url";
 import { sendSummaryEmailBody } from "./validation";
 import { createEmailProvider } from "@/utils/email/provider";
 import {
@@ -29,7 +33,9 @@ import {
   buildArchivedEmailSummaryItems,
 } from "./archived-emails";
 
-export const maxDuration = 60;
+export const maxDuration = 300;
+
+const COLD_EMAIL_DISPLAY_LIMIT = 100;
 
 export const GET = withEmailAccount("resend/summary", async (request) => {
   // send to self
@@ -94,9 +100,10 @@ async function sendEmail({
 
   logger.info("Sending summary email");
 
-  // run every 7 days. but overlap by 1 hour
+  // Weekly, with 1 hour of slack so a run scheduled exactly 7 days after the
+  // last send isn't skipped by small timing differences.
   const days = 7;
-  const cutOffDate = subHours(new Date(), days * 24 + 1);
+  const cutOffDate = subHours(new Date(), days * 24 - 1);
 
   if (!force) {
     const emailAccount = await prisma.emailAccount.findUnique({
@@ -148,119 +155,44 @@ async function sendEmail({
         systemType: SystemType.COLD_EMAIL,
       },
     },
-    select: { id: true },
+    select: { id: true, groupId: true },
   });
 
-  const archivedActionWhere = {
-    type: ActionType.ARCHIVE,
-    createdAt: { gt: cutOffDate },
-    executedRule: {
-      emailAccountId,
-      automated: true,
-    },
-    OR: [
-      {
-        scheduledAction: {
-          is: { status: ScheduledActionStatus.COMPLETED },
-        },
-      },
-      {
-        scheduledAction: { is: null },
-        executedRule: { status: ExecutedRuleStatus.APPLIED },
-      },
-    ],
-  } satisfies Prisma.ExecutedActionWhereInput;
+  const coldExecutedRuleWhere = coldEmailRule
+    ? ({
+        ruleId: coldEmailRule.id,
+        automated: true,
+        createdAt: { gt: cutOffDate },
+      } satisfies Prisma.ExecutedRuleWhereInput)
+    : null;
 
-  // Get counts and recent threads for each type
   const [
-    counts,
-    needsReply,
-    awaitingReply,
+    coldEmailCount,
     coldExecutedRules,
-    archivedEmailCount,
-    archivedActions,
+    { count: archivedEmailCount, actions: archivedActions },
   ] = await Promise.all([
-    // total count
-    // NOTE: should really be distinct by threadId. this will cause a mismatch in some cases
-    prisma.threadTracker.groupBy({
-      by: ["type"],
-      where: {
-        emailAccountId,
-        resolved: false,
-      },
-      _count: true,
-    }),
-    // needs reply
-    prisma.threadTracker.findMany({
-      where: {
-        emailAccountId,
-        type: ThreadTrackerType.NEEDS_REPLY,
-        resolved: false,
-      },
-      orderBy: { sentAt: "desc" },
-      take: 20,
-      distinct: ["threadId"],
-    }),
-    // awaiting reply
-    prisma.threadTracker.findMany({
-      where: {
-        emailAccountId,
-        type: ThreadTrackerType.AWAITING,
-        resolved: false,
-        // only show emails that are more than 3 days overdue
-        sentAt: { lt: subHours(new Date(), 24 * 3) },
-      },
-      orderBy: { sentAt: "desc" },
-      take: 20,
-      distinct: ["threadId"],
-    }),
-    // cold emails
-    coldEmailRule
+    coldExecutedRuleWhere
+      ? prisma.executedRule.count({ where: coldExecutedRuleWhere })
+      : Promise.resolve(0),
+    coldExecutedRuleWhere
       ? prisma.executedRule.findMany({
-          where: {
-            ruleId: coldEmailRule.id,
-            automated: true,
-            createdAt: { gt: cutOffDate },
-          },
+          where: coldExecutedRuleWhere,
+          orderBy: { createdAt: "desc" },
+          take: COLD_EMAIL_DISPLAY_LIMIT,
           select: {
             messageId: true,
             createdAt: true,
           },
         })
       : Promise.resolve([]),
-    prisma.executedAction.count({
-      where: archivedActionWhere,
-    }),
-    prisma.executedAction.findMany({
-      where: archivedActionWhere,
-      orderBy: { createdAt: "desc" },
-      take: ARCHIVED_EMAIL_DISPLAY_LIMIT,
-      select: {
-        id: true,
-        createdAt: true,
-        executedRule: {
-          select: {
-            messageId: true,
-            rule: {
-              select: {
-                name: true,
-                systemType: true,
-              },
-            },
-          },
-        },
-      },
+    getArchivedActions({
+      emailAccountId,
+      cutOffDate,
+      coldEmailRuleId: coldEmailRule?.id,
     }),
   ]);
 
-  const typeCounts = Object.fromEntries(
-    counts.map((count) => [count.type, count._count]),
-  );
-
-  // get messages
   const messageIds = [
-    ...needsReply.map((m) => m.messageId),
-    ...awaitingReply.map((m) => m.messageId),
     ...coldExecutedRules.map((r) => r.messageId),
     ...archivedActions.map((a) => a.executedRule.messageId),
   ];
@@ -281,54 +213,97 @@ async function sendEmail({
     messages.map((message) => [message.id, message]),
   );
 
-  const recentNeedsReply = needsReply.map((t) => {
-    const message = messageMap[t.messageId];
-    return {
-      from: message?.headers.from || "Unknown",
-      subject: decodeSnippet(message?.snippet) || "",
-      sentAt: t.sentAt,
-    };
-  });
+  const mailUrl = new URL(
+    `/${encodeURIComponent(emailAccountId)}/mail`,
+    env.NEXT_PUBLIC_BASE_URL,
+  ).href;
+  const getEmailLinks = (
+    message: ParsedMessage,
+    senderAddress = extractEmailAddress(message.headers.from),
+  ) => {
+    if (!env.NEXT_PUBLIC_MAIL_APP_ENABLED) {
+      const {
+        email,
+        account: { provider },
+      } = emailAccount;
+      return {
+        url: getEmailUrlForMessage(
+          message.id,
+          message.threadId,
+          email,
+          provider,
+        ),
+        senderUrl: senderAddress
+          ? getEmailSearchUrl(senderAddress, email, provider)
+          : undefined,
+      };
+    }
 
-  const recentAwaitingReply = awaitingReply.map((t) => {
-    const message = messageMap[t.messageId];
     return {
-      from: message?.headers.to || "Unknown",
-      subject: decodeSnippet(message?.snippet) || "",
-      sentAt: t.sentAt,
+      url: `${mailUrl}?${new URLSearchParams({ "thread-id": message.threadId })}`,
+      senderUrl: senderAddress
+        ? `${mailUrl}?${new URLSearchParams({ q: `from:${senderAddress}` })}`
+        : undefined,
     };
-  });
+  };
 
-  const coldEmailers = coldExecutedRules.map((r) => {
+  const coldMessages = coldExecutedRules.flatMap((r) => {
     const message = messageMap[r.messageId];
-    return {
-      from: message?.headers.from || "Unknown",
-      subject: decodeSnippet(message?.snippet) || "",
-      sentAt: r.createdAt,
-    };
+    if (!message) return [];
+    const senderAddress = extractEmailAddress(message.headers.from);
+    return [{ message, senderAddress, sentAt: r.createdAt }];
   });
+  const coldSenderValues = new Set(
+    coldMessages
+      .map(({ senderAddress }) => normalizeGroupItemValue(senderAddress))
+      .filter(Boolean),
+  );
+  const flaggedSenders =
+    coldEmailRule?.groupId && coldSenderValues.size
+      ? await prisma.groupItem.findMany({
+          where: {
+            groupId: coldEmailRule.groupId,
+            type: GroupItemType.FROM,
+            exclude: false,
+            value: { in: [...coldSenderValues] },
+          },
+          select: { id: true, value: true },
+        })
+      : [];
+  const senderIds = new Map(flaggedSenders.map(({ id, value }) => [value, id]));
+  const coldEmailers = coldMessages.map(
+    ({ message, senderAddress, sentAt }) => {
+      const senderId = senderIds.get(normalizeGroupItemValue(senderAddress));
+      return {
+        from: message.headers.from || "Unknown",
+        subject:
+          message.headers.subject || decodeSnippet(message.snippet) || "",
+        sentAt,
+        ...getEmailLinks(message, senderAddress),
+        notColdUrl: senderId
+          ? new URL(
+              `/${encodeURIComponent(emailAccountId)}/cold-email-blocker?${new URLSearchParams({ "not-cold": senderId })}`,
+              env.NEXT_PUBLIC_BASE_URL,
+            ).href
+          : undefined,
+      };
+    },
+  );
 
   const archivedEmails = buildArchivedEmailSummaryItems({
     archivedActions,
     messageMap,
+    getEmailLinks,
   });
 
-  const shouldSendEmail = !!(
-    archivedEmailCount ||
-    coldEmailers.length ||
-    typeCounts[ThreadTrackerType.NEEDS_REPLY] ||
-    typeCounts[ThreadTrackerType.AWAITING] ||
-    typeCounts[ThreadTrackerType.NEEDS_ACTION]
-  );
+  const shouldSendEmail = !!(archivedEmailCount || coldEmailCount);
 
   logger.info("Sending summary email to user", {
     shouldSendEmail,
     archivedEmailCount,
     archivedEmailsShown: archivedEmails.length,
-    coldEmailers: coldEmailers.length,
-    needsReplyCount: typeCounts[ThreadTrackerType.NEEDS_REPLY],
-    awaitingReplyCount: typeCounts[ThreadTrackerType.AWAITING],
-    needsActionCount: typeCounts[ThreadTrackerType.NEEDS_ACTION],
+    coldEmailCount,
+    coldEmailersShown: coldEmailers.length,
   });
 
   async function sendEmail({
@@ -345,14 +320,11 @@ async function sendEmail({
       to: userEmail,
       emailProps: {
         baseUrl: env.NEXT_PUBLIC_BASE_URL,
+        emailAccountId,
         archivedEmailCount,
         archivedEmails,
+        coldEmailCount,
         coldEmailers,
-        needsReplyCount: typeCounts[ThreadTrackerType.NEEDS_REPLY],
-        awaitingReplyCount: typeCounts[ThreadTrackerType.AWAITING],
-        needsActionCount: typeCounts[ThreadTrackerType.NEEDS_ACTION],
-        needsReply: recentNeedsReply,
-        awaitingReply: recentAwaitingReply,
         unsubscribeToken: token,
       },
     });
@@ -414,4 +386,87 @@ async function getMessages({
   }
 
   return messages;
+}
+
+// Immediate and delayed archives are queried separately so each can start from
+// an index; a single OR across the joined tables scans every ExecutedAction.
+async function getArchivedActions({
+  emailAccountId,
+  cutOffDate,
+  coldEmailRuleId,
+}: {
+  emailAccountId: string;
+  cutOffDate: Date;
+  coldEmailRuleId?: string;
+}) {
+  // Keep archives whose rule ran before this week's cold-email reporting window.
+  const executedRuleWhere = {
+    emailAccountId,
+    automated: true,
+    OR: coldEmailRuleId
+      ? [
+          { ruleId: null },
+          { ruleId: { not: coldEmailRuleId } },
+          { createdAt: { lte: cutOffDate } },
+        ]
+      : undefined,
+  } satisfies Prisma.ExecutedRuleWhereInput;
+  const immediateWhere = {
+    type: ActionType.ARCHIVE,
+    createdAt: { gt: cutOffDate },
+    scheduledAction: { is: null },
+    executedRule: {
+      ...executedRuleWhere,
+      status: ExecutedRuleStatus.APPLIED,
+      // Immediate actions are created with their rule, but the rule's timestamp
+      // is taken before AI processing, so allow it to trail the action.
+      createdAt: { gt: subDays(cutOffDate, 1) },
+    },
+  } satisfies Prisma.ExecutedActionWhereInput;
+
+  // Delayed actions are created when they run, possibly long after the rule,
+  // so they are found through their scheduled action instead.
+  const delayedWhere = {
+    type: ActionType.ARCHIVE,
+    createdAt: { gt: cutOffDate },
+    scheduledAction: {
+      is: {
+        emailAccountId,
+        status: ScheduledActionStatus.COMPLETED,
+        executedAt: { gt: cutOffDate },
+      },
+    },
+    executedRule: executedRuleWhere,
+  } satisfies Prisma.ExecutedActionWhereInput;
+
+  const findArchivedActions = (where: Prisma.ExecutedActionWhereInput) =>
+    prisma.executedAction.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      take: ARCHIVED_EMAIL_DISPLAY_LIMIT,
+      select: {
+        id: true,
+        createdAt: true,
+        executedRule: {
+          select: {
+            messageId: true,
+            rule: { select: { name: true, systemType: true } },
+          },
+        },
+      },
+    });
+
+  const [immediateCount, delayedCount, immediateActions, delayedActions] =
+    await Promise.all([
+      prisma.executedAction.count({ where: immediateWhere }),
+      prisma.executedAction.count({ where: delayedWhere }),
+      findArchivedActions(immediateWhere),
+      findArchivedActions(delayedWhere),
+    ]);
+
+  const actions = [...immediateActions, ...delayedActions]
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .slice(0, ARCHIVED_EMAIL_DISPLAY_LIMIT);
+
+  return { count: immediateCount + delayedCount, actions };
 }

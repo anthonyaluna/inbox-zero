@@ -135,6 +135,8 @@ export async function posthogCaptureEvent(
   // biome-ignore lint/suspicious/noExplicitAny: existing loose external shape
   properties?: Record<string, any>,
   sendFeatureFlags?: boolean,
+  // A stable uuid with the same timestamp lets PostHog drop redeliveries.
+  { uuid, timestamp }: { uuid?: string; timestamp?: Date } = {},
 ) {
   try {
     if (!env.NEXT_PUBLIC_POSTHOG_KEY) {
@@ -148,6 +150,8 @@ export async function posthogCaptureEvent(
       event,
       properties,
       sendFeatureFlags,
+      uuid,
+      timestamp,
     });
     try {
       await client.flush();
@@ -197,6 +201,10 @@ export async function trackStripeCheckoutCreated(
   checkoutSessionId: string,
   properties?: Properties,
 ) {
+  const checkoutProperties = {
+    ...properties,
+    checkoutSessionIdHash: getCheckoutSessionIdHash(checkoutSessionId),
+  };
   const dedupeKey = `posthog:stripe-checkout-created:${checkoutSessionId}`;
   let firstCapture: string | null;
 
@@ -209,7 +217,11 @@ export async function trackStripeCheckoutCreated(
     logger.error("Error deduplicating Stripe checkout creation event", {
       error,
     });
-    return posthogCaptureEvent(email, "Stripe checkout created", properties);
+    return posthogCaptureEvent(
+      email,
+      "Stripe checkout created",
+      checkoutProperties,
+    );
   }
 
   if (!firstCapture) return;
@@ -217,7 +229,7 @@ export async function trackStripeCheckoutCreated(
   const captured = await posthogCaptureEvent(
     email,
     "Stripe checkout created",
-    properties,
+    checkoutProperties,
   );
   if (captured) return;
 
@@ -235,6 +247,10 @@ export async function trackStripeCheckoutCompleted(
   properties?: Properties,
 ) {
   return posthogCaptureEvent(email, "Stripe checkout completed", properties);
+}
+
+export function getCheckoutSessionIdHash(checkoutSessionId: string) {
+  return hash(checkoutSessionId);
 }
 
 export async function trackError({
@@ -306,6 +322,31 @@ export async function trackBillingTrialStarted(
       premiumStatus: "on_trial",
     },
   });
+}
+
+export async function trackBillingTrialConverted(
+  email: string,
+  attributes: Properties,
+) {
+  return posthogCaptureEvent(email, "billing_trial_converted", {
+    ...attributes,
+    $set: {
+      premium: true,
+      premiumTier: "subscription",
+      premiumStatus: "active",
+    },
+  });
+}
+
+export async function trackBillingCancellationInitiated(
+  email: string,
+  attributes: Properties,
+) {
+  return posthogCaptureEvent(
+    email,
+    "billing_cancellation_initiated",
+    attributes,
+  );
 }
 
 export async function trackSubscriptionCustom(
@@ -456,6 +497,13 @@ export async function trackFirstTimeEvent({
   } catch (error) {
     logger.error("Error tracking first-time event", { error, event });
   }
+}
+
+export async function trackSignupIntent(email: string, intent: string) {
+  return posthogCaptureEvent(email, "Signup intent selected", {
+    signupIntent: intent,
+    $set: { signupIntent: intent },
+  });
 }
 
 export async function trackOnboardingAnswer(

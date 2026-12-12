@@ -11,15 +11,11 @@ import { useRouter } from "next/navigation";
 import { type SubmitHandler, useFieldArray, useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { usePostHog } from "posthog-js/react";
+import type { MessageDescriptor } from "@lingui/core";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { env } from "@/env";
 import { isDeleteEmailActionEnabled } from "@/utils/delete-email-action";
-import {
-  PencilIcon,
-  TrashIcon,
-  InboxIcon,
-  ZapIcon,
-  ChevronRightIcon,
-} from "lucide-react";
+import { PencilIcon, TrashIcon, InboxIcon, ZapIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/Input";
 import { toastError, toastSuccess } from "@/components/Toast";
@@ -42,14 +38,13 @@ import { AlertError } from "@/components/Alert";
 import { LearnedPatternsDialog } from "@/app/(app)/[emailAccountId]/assistant/group/LearnedPatterns";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { prefixPath } from "@/utils/path";
-import { getEmailTerminology } from "@/utils/terminology";
+import { getEmailTerminologyMessages } from "@/utils/terminology-messages";
 import {
   Collapsible,
   CollapsibleContent,
-  CollapsibleTrigger,
+  CollapsibleHeading,
 } from "@/components/ui/collapsible";
 import { Form } from "@/components/ui/form";
-import { cn } from "@/utils";
 import { ACTION_TYPE_LABELS, getActionIcon } from "@/utils/action-display";
 import { useFolders } from "@/hooks/useFolders";
 import { isConversationStatusType } from "@/utils/reply-tracker/conversation-status-config";
@@ -81,14 +76,15 @@ import type { AttachmentSourceInput } from "@/utils/attachments/source-schema";
 import type { GetMessagingChannelsResponse } from "@/app/api/user/messaging-channels/route";
 import { usePremium } from "@/hooks/usePremium";
 import { hasTierAccess } from "@/utils/premium";
+import { shouldIncludeDigestAction } from "@/utils/premium/digest";
 import { UpgradeToPlusButton } from "@/components/UpgradeToPlusButton";
+import { useIntegrationActionsEnabled } from "@/hooks/useFeatureFlags";
 import { getConnectedRuleNotificationChannels } from "@/utils/messaging/routes";
-import { sortActionsByPriority } from "@/utils/action-sort";
-import {
-  denormalizeDraftReplyActions,
-  normalizeDraftReplyActions,
-} from "@/app/(app)/[emailAccountId]/assistant/draftReplyActions";
 import { isDraftReplyActionType } from "@/utils/actions/draft-reply";
+import {
+  buildPersistedRuleActions,
+  getRuleFormActionState,
+} from "@/app/(app)/[emailAccountId]/assistant/ruleFormActions";
 
 export function Rule({
   ruleId,
@@ -131,48 +127,28 @@ export function RuleForm({
   mutate?: (data?: any, options?: any) => void;
   onCancel?: () => void;
 }) {
+  const { t, i18n } = useLingui();
   const { emailAccountId, provider } = useAccount();
+  const integrationActionsEnabled = useIntegrationActionsEnabled();
   const { tier, isLoading: isLoadingPremium } = usePremium();
   const hasDigestAccess = hasTierAccess({
     tier,
     minimumTier: "PLUS_MONTHLY",
   });
-  const ruleEditorActions = getRuleEditorActions(rule.actions);
+  const ruleFormActionState = getRuleFormActionState({
+    actions: rule.actions,
+    webhookActionsEnabled: env.NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED !== false,
+  });
 
   const form = useForm<CreateRuleBody>({
     resolver: zodResolver(createRuleBody),
     defaultValues: rule
       ? {
           ...rule,
-          digest: ruleEditorActions.some(
-            (action) => action.type === ActionType.DIGEST,
-          ),
+          digest: ruleFormActionState.digest,
           notifyMessagingChannelId:
-            ruleEditorActions.find(
-              (action) => action.type === ActionType.NOTIFY_MESSAGING_CHANNEL,
-            )?.messagingChannelId ?? null,
-          actions: [
-            ...normalizeDraftReplyActions(
-              sortActionsByPriority(
-                ruleEditorActions
-                  .filter(
-                    (action) =>
-                      action.type !== ActionType.DIGEST &&
-                      action.type !== ActionType.NOTIFY_MESSAGING_CHANNEL,
-                  )
-                  .map((action) => ({
-                    ...action,
-                    delayInMinutes: action.delayInMinutes,
-                    content: {
-                      ...action.content,
-                      setManually: !!action.content?.value,
-                    },
-                    folderName: action.folderName,
-                    folderId: action.folderId,
-                  })),
-              ),
-            ),
-          ],
+            ruleFormActionState.notifyMessagingChannelId,
+          actions: ruleFormActionState.actions,
         }
       : undefined,
   });
@@ -224,66 +200,32 @@ export function RuleForm({
 
   const onSubmit: SubmitHandler<CreateRuleBody> = useCallback(
     async (data) => {
-      // set content to empty string if it's not set manually
-      for (const action of data.actions) {
-        if (isDraftReplyActionType(action.type)) {
-          if (!action.content?.setManually) {
-            action.content = { value: "", ai: false };
-          }
-        }
-      }
-
-      const normalizedActions = denormalizeDraftReplyActions(data.actions);
-
-      const hasDraftAction = normalizedActions.some((action) =>
-        isDraftReplyActionType(action.type),
-      );
-
-      // When the user lacks digest access the toggle is hidden, so preserve
-      // any existing DIGEST action rather than silently dropping it.
-      const actionsToSubmit = [...normalizedActions];
       const existingDigestAction = rule.actions.find(
         (action) => action.type === ActionType.DIGEST,
       );
-      const includeDigestAction = hasDigestAccess
-        ? data.digest
-        : !!existingDigestAction;
-      if (includeDigestAction) {
-        actionsToSubmit.push({
-          id: existingDigestAction?.id,
-          type: ActionType.DIGEST,
-        });
-      }
-
-      // Add NOTIFY_MESSAGING_CHANNEL action if a channel is selected
-      if (data.notifyMessagingChannelId) {
-        const existingNotifyAction = rule.actions.find(
-          (action) => action.type === ActionType.NOTIFY_MESSAGING_CHANNEL,
-        );
-
-        actionsToSubmit.push({
-          id: existingNotifyAction?.id,
-          type: ActionType.NOTIFY_MESSAGING_CHANNEL,
-          messagingChannelId: data.notifyMessagingChannelId,
-        });
-      }
+      const includeDigestAction = shouldIncludeDigestAction({
+        digestFeatureEnabled: !!env.NEXT_PUBLIC_DIGEST_ENABLED,
+        hasDigestAccess,
+        wantsDigest: !!data.digest,
+        hasExistingDigest: !!existingDigestAction,
+      });
+      const actionsToSubmit = buildPersistedRuleActions({
+        formActions: data.actions,
+        originalActions: rule.actions,
+        includeDigestAction,
+        notifyMessagingChannelId: data.notifyMessagingChannelId,
+        webhookActionsEnabled: env.NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED !== false,
+      });
+      const hasDraftAction = actionsToSubmit.some((action) =>
+        isDraftReplyActionType(action.type),
+      );
 
       if (data.id) {
-        const orderedActionsToSubmit = restorePersistedActionSequence({
-          actions: actionsToSubmit,
-          originalActions: rule.actions,
-        });
-
         if (mutate) {
-          // mutate delayInMinutes optimistically to keep the UI consistent
-          // in case the modal is reopened immediately after saving
           const optimisticData = {
             rule: {
               ...rule,
-              actions: rule.actions.map((action, index) => ({
-                ...action,
-                delayInMinutes: data.actions[index]?.delayInMinutes,
-              })),
+              actions: actionsToSubmit,
             },
           };
           mutate(optimisticData, false);
@@ -291,7 +233,7 @@ export function RuleForm({
 
         const res = await updateRuleAction(emailAccountId, {
           ...data,
-          actions: orderedActionsToSubmit,
+          actions: actionsToSubmit,
           id: data.id,
         });
 
@@ -301,7 +243,7 @@ export function RuleForm({
           if (mutate) mutate();
         } else if (!res?.data?.rule) {
           toastError({
-            description: "There was an error updating the rule.",
+            description: t`There was an error updating the rule.`,
           });
           if (mutate) mutate();
         } else {
@@ -310,16 +252,15 @@ export function RuleForm({
             ruleId: res.data.rule.id,
             attachmentSources,
             shouldSave: hasDraftAction,
-            successMessage: "Saved!",
-            partialErrorMessage:
-              "Rule saved, but draft attachment sources could not be updated.",
+            successMessage: t`Saved!`,
+            partialErrorMessage: t`Rule saved, but draft attachment sources could not be updated.`,
           });
 
           // Revalidate to get the real data from server
           if (mutate) mutate();
           posthog.capture("User updated AI rule", {
             conditions: data.conditions.map((condition) => condition.type),
-            actions: orderedActionsToSubmit.map((action) => action.type),
+            actions: actionsToSubmit.map((action) => action.type),
             runOnThreads: data.runOnThreads,
             digest: data.digest,
           });
@@ -340,7 +281,7 @@ export function RuleForm({
           toastError({ description: res.serverError });
         } else if (!res?.data?.rule) {
           toastError({
-            description: "There was an error creating the rule.",
+            description: t`There was an error creating the rule.`,
           });
         } else {
           await handleRuleAttachmentSourceSave({
@@ -348,9 +289,8 @@ export function RuleForm({
             ruleId: res.data.rule.id,
             attachmentSources,
             shouldSave: hasDraftAction,
-            successMessage: "Created!",
-            partialErrorMessage:
-              "Rule created, but draft attachment sources could not be saved.",
+            successMessage: t`Created!`,
+            partialErrorMessage: t`Rule created, but draft attachment sources could not be saved.`,
           });
 
           posthog.capture("User created AI rule", {
@@ -380,6 +320,7 @@ export function RuleForm({
       mutate,
       rule,
       hasDigestAccess,
+      t,
     ],
   );
 
@@ -397,17 +338,20 @@ export function RuleForm({
         formState.errors?.actions?.[index]?.url?.root?.message ||
         formState.errors?.actions?.[index]?.labelId?.root?.message ||
         formState.errors?.actions?.[index]?.to?.root?.message ||
-        formState.errors?.actions?.[index]?.messagingChannelId?.message;
-      if (actionError) actionErrors.push(actionError);
+        formState.errors?.actions?.[index]?.messagingChannelId?.message ||
+        formState.errors?.actions?.[index]?.integrationArgs?.message ||
+        formState.errors?.actions?.[index]?.integrationArgs?.root?.message;
+      // react-hook-form widens a nested record's message to string | FieldError
+      if (typeof actionError === "string") actionErrors.push(actionError);
     });
     return actionErrors;
   }, [formState, watch]);
 
   const conditionalOperator = watch("conditionalOperator");
-  const terminology = getEmailTerminology(provider);
+  const terminology = getEmailTerminologyMessages(provider);
   const existingActionTypes = useMemo(
-    () => ruleEditorActions.map((action) => action.type),
-    [ruleEditorActions],
+    () => ruleFormActionState.editableActionTypes,
+    [ruleFormActionState.editableActionTypes],
   );
 
   const formErrors = useMemo(
@@ -425,11 +369,20 @@ export function RuleForm({
         labelActionText: terminology.label.action,
         systemType: rule.systemType,
         existingActionTypes,
+        integrationActionsEnabled,
       }).map((option) => ({
         ...option,
+        label: i18n._(option.label),
         icon: getActionIcon(option.value),
       })),
-    [existingActionTypes, provider, terminology.label.action, rule.systemType],
+    [
+      existingActionTypes,
+      i18n,
+      integrationActionsEnabled,
+      provider,
+      terminology.label.action,
+      rule.systemType,
+    ],
   );
 
   const [isNameEditMode, setIsNameEditMode] = useState(alwaysEditMode);
@@ -448,7 +401,7 @@ export function RuleForm({
         {isSubmitted && formErrors.length > 0 && (
           <div className="mt-4">
             <AlertError
-              title="Error"
+              title={t`Error`}
               description={
                 <ul className="list-disc">
                   {formErrors.map((message) => (
@@ -465,10 +418,10 @@ export function RuleForm({
             <Input
               type="text"
               name="name"
-              label="Rule name"
+              label={t`Rule name`}
               registerProps={register("name")}
               error={errors.name}
-              placeholder="e.g. Label receipts"
+              placeholder={t`e.g. Label receipts`}
             />
           ) : (
             <TypographyH3
@@ -484,12 +437,12 @@ export function RuleForm({
         <RuleSectionCard
           icon={InboxIcon}
           color="blue"
-          title="When I get an email"
+          title={t`When I get an email`}
           className="!mt-6"
           errors={
             errors.conditions?.root?.message ? (
               <AlertError
-                title="Error"
+                title={t`Error`}
                 description={errors.conditions.root.message}
               />
             ) : undefined
@@ -512,11 +465,11 @@ export function RuleForm({
         <RuleSectionCard
           icon={ZapIcon}
           color="green"
-          title="Then"
+          title={t`Then`}
           errors={
             actionErrors.length > 0 ? (
               <AlertError
-                title="Error"
+                title={t`Error`}
                 description={
                   <ul className="list-inside list-disc">
                     {actionErrors.map((error, index) => (
@@ -555,29 +508,18 @@ export function RuleForm({
         </RuleSectionCard>
 
         <Collapsible open={isAdvancedOpen} onOpenChange={setIsAdvancedOpen}>
-          <CollapsibleTrigger asChild>
-            <button
-              type="button"
-              className="flex w-full items-center gap-2 py-2 text-sm font-medium text-left text-muted-foreground hover:text-foreground transition-colors"
-            >
-              <ChevronRightIcon
-                className={cn(
-                  "size-4 transition-transform",
-                  isAdvancedOpen && "rotate-90",
-                )}
-              />
-              Advanced options
-            </button>
-          </CollapsibleTrigger>
+          <CollapsibleHeading>
+            <Trans>Advanced options</Trans>
+          </CollapsibleHeading>
           <CollapsibleContent>
             {isAdvancedOpen ? (
               <div className="rounded-md border divide-y">
                 <AdvancedRow
-                  title="Apply to threads"
-                  description="Run on every reply in a conversation, not just the first message."
+                  title={t`Apply to threads`}
+                  description={t`Run on every reply in a conversation, not just the first message.`}
                 >
                   <Tooltip
-                    content="This can't be changed for this rule type."
+                    content={t`This can't be changed for this rule type.`}
                     hide={allowMultipleConditions(rule.systemType)}
                   >
                     <span>
@@ -595,10 +537,15 @@ export function RuleForm({
 
                 {env.NEXT_PUBLIC_DIGEST_ENABLED && (
                   <AdvancedRow
-                    title="Include in digest"
-                    description="Show matched emails in your digest summary."
+                    title={t`Include in digest`}
+                    description={
+                      !hasDigestAccess && watch("digest")
+                        ? t`Digests are available on the Plus plan. Turn this off to update this rule on your current plan.`
+                        : t`Show matched emails in your digest summary.`
+                    }
                   >
-                    {isLoadingPremium ? null : hasDigestAccess ? (
+                    {isLoadingPremium ? null : hasDigestAccess ||
+                      watch("digest") ? (
                       <Toggle
                         name="digest"
                         enabled={watch("digest") || false}
@@ -607,7 +554,9 @@ export function RuleForm({
                         }}
                       />
                     ) : (
-                      <UpgradeToPlusButton tooltip="Upgrade to the Plus plan to include emails in your digest." />
+                      <UpgradeToPlusButton
+                        tooltip={t`Upgrade to the Plus plan to include emails in your digest.`}
+                      />
                     )}
                   </AdvancedRow>
                 )}
@@ -630,11 +579,11 @@ export function RuleForm({
 
                 {!!rule.id && (
                   <AdvancedRow
-                    title="Learned patterns"
-                    description="Patterns inferred from your corrections."
+                    title={t`Learned patterns`}
+                    description={t`Patterns inferred from your corrections.`}
                   >
                     <Tooltip
-                      content="Learned patterns aren't available for this rule type."
+                      content={t`Learned patterns aren't available for this rule type.`}
                       hide={!isConversationStatusType(rule.systemType)}
                     >
                       <span>
@@ -642,7 +591,7 @@ export function RuleForm({
                           ruleId={rule.id}
                           groupId={rule.groupId || null}
                           disabled={isConversationStatusType(rule.systemType)}
-                          label="View"
+                          label={t`View`}
                         />
                       </span>
                     </Tooltip>
@@ -651,8 +600,8 @@ export function RuleForm({
 
                 {rule.id && !rule.systemType && (
                   <AdvancedRow
-                    title="Delete rule"
-                    description="Permanently remove this rule."
+                    title={t`Delete rule`}
+                    description={t`Permanently remove this rule.`}
                   >
                     <Button
                       size="sm"
@@ -662,7 +611,7 @@ export function RuleForm({
                       disabled={isSubmitting}
                       onClick={async () => {
                         const yes = confirm(
-                          "Are you sure you want to delete this rule?",
+                          t`Are you sure you want to delete this rule?`,
                         );
                         if (yes) {
                           try {
@@ -679,7 +628,7 @@ export function RuleForm({
                               });
                             } else {
                               toastSuccess({
-                                description: "The rule has been deleted.",
+                                description: t`The rule has been deleted.`,
                               });
 
                               if (isDialog && onSuccess) {
@@ -695,7 +644,7 @@ export function RuleForm({
                             }
                           } catch {
                             toastError({
-                              description: "Failed to delete rule.",
+                              description: t`Failed to delete rule.`,
                             });
                           } finally {
                             setIsDeleting(false);
@@ -703,7 +652,7 @@ export function RuleForm({
                         }
                       }}
                     >
-                      Delete
+                      <Trans>Delete</Trans>
                     </Button>
                   </AdvancedRow>
                 )}
@@ -715,7 +664,7 @@ export function RuleForm({
         <div className="flex justify-end space-x-2 !mt-6">
           {onCancel && (
             <Button variant="outline" size="sm" onClick={onCancel}>
-              Cancel
+              <Trans>Cancel</Trans>
             </Button>
           )}
 
@@ -726,11 +675,11 @@ export function RuleForm({
               loading={isSubmitting}
               disabled={isDeleting}
             >
-              Save
+              <Trans>Save</Trans>
             </Button>
           ) : (
             <Button type="submit" size="sm" loading={isSubmitting}>
-              Create
+              <Trans>Create</Trans>
             </Button>
           )}
         </div>
@@ -756,6 +705,7 @@ function NotifyChannelRow({
   onChange: (channelId: string | null) => void;
   hasDraftToChat?: boolean;
 }) {
+  const { t, i18n } = useLingui();
   const router = useRouter();
   const connectedChannels = getConnectedRuleNotificationChannels(channels);
   const hasChannels = connectedChannels.length > 0;
@@ -768,18 +718,20 @@ function NotifyChannelRow({
 
   const channelsPath = prefixPath(emailAccountId, "/channels");
   const draftsNote = hasDraftToChat
-    ? "Drafts also go to chat — configured in actions above."
+    ? t`Drafts also go to chat — configured in actions above.`
     : undefined;
 
   if (!hasChannels) {
     return (
       <AdvancedRow
-        title="Notify in chat"
-        description="Send a message when this rule matches."
+        title={t`Notify in chat`}
+        description={t`Send a message when this rule matches.`}
         note={draftsNote}
       >
         <Button asChild variant="outline" size="sm">
-          <Link href={channelsPath}>Connect</Link>
+          <Link href={channelsPath}>
+            <Trans>Connect</Trans>
+          </Link>
         </Button>
       </AdvancedRow>
     );
@@ -798,8 +750,8 @@ function NotifyChannelRow({
 
   return (
     <AdvancedRow
-      title="Notify in chat"
-      description="Send a message when this rule matches."
+      title={t`Notify in chat`}
+      description={t`Send a message when this rule matches.`}
       note={draftsNote}
     >
       <Select
@@ -816,7 +768,9 @@ function NotifyChannelRow({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="off">Off</SelectItem>
+          <SelectItem value="off">
+            <Trans>Off</Trans>
+          </SelectItem>
           {showGroups
             ? Array.from(channelsByProvider.entries()).map(
                 ([provider, providerChannels]) => (
@@ -826,7 +780,7 @@ function NotifyChannelRow({
                     </SelectLabel>
                     {providerChannels.map((channel) => (
                       <SelectItem key={channel.id} value={channel.id}>
-                        {formatMessagingDestinationLabel(channel)}
+                        {formatMessagingDestinationLabel(channel, i18n)}
                       </SelectItem>
                     ))}
                   </SelectGroup>
@@ -834,14 +788,14 @@ function NotifyChannelRow({
               )
             : connectedChannels.map((channel) => (
                 <SelectItem key={channel.id} value={channel.id}>
-                  {formatMessagingDestinationLabel(channel)}
+                  {formatMessagingDestinationLabel(channel, i18n)}
                 </SelectItem>
               ))}
           {canConnect ? (
             <>
               <SelectSeparator />
               <SelectItem value={CONNECT_SENTINEL}>
-                + Connect new channel
+                <Trans>+ Connect new channel</Trans>
               </SelectItem>
             </>
           ) : null}
@@ -883,58 +837,10 @@ function allowMultipleConditions(systemType: SystemType | null | undefined) {
   );
 }
 
-function restorePersistedActionSequence({
-  actions,
-  originalActions,
-}: {
-  actions: CreateRuleBody["actions"];
-  originalActions: CreateRuleBody["actions"];
-}) {
-  const originalIndexById = new Map(
-    originalActions.flatMap((action, index) =>
-      action.id ? [[action.id, index] as const] : [],
-    ),
-  );
-
-  if (originalIndexById.size === 0) return actions;
-
-  const existing: CreateRuleBody["actions"] = [];
-  const added: CreateRuleBody["actions"] = [];
-
-  for (const action of actions) {
-    if (action.id && originalIndexById.has(action.id)) {
-      existing.push(action);
-    } else {
-      added.push(action);
-    }
-  }
-
-  if (existing.length === 0) return actions;
-
-  existing.sort(
-    (a, b) =>
-      (originalIndexById.get(a.id ?? "") ?? 0) -
-      (originalIndexById.get(b.id ?? "") ?? 0),
-  );
-
-  return [...existing, ...added];
-}
-
-function getRuleEditorActions(actions: CreateRuleBody["actions"]) {
-  let filteredActions = actions;
-
-  if (env.NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED === false) {
-    filteredActions = filteredActions.filter(
-      (action) => action.type !== ActionType.CALL_WEBHOOK,
-    );
-  }
-
-  return filteredActions;
-}
-
 type ActionTypeOption = {
-  label: string;
+  label: MessageDescriptor;
   value: ActionType;
+  dividerBefore?: boolean;
 };
 
 export function getRuleActionTypeOptions({
@@ -942,11 +848,13 @@ export function getRuleActionTypeOptions({
   labelActionText,
   systemType,
   existingActionTypes,
+  integrationActionsEnabled,
 }: {
   provider: string;
-  labelActionText: string;
+  labelActionText: MessageDescriptor;
   systemType: SystemType | null | undefined;
   existingActionTypes: ActionType[];
+  integrationActionsEnabled: boolean;
 }): ActionTypeOption[] {
   const availableActions = new Set(
     getAvailableActionsForRuleEditor({
@@ -954,7 +862,12 @@ export function getRuleActionTypeOptions({
       existingActionTypes,
     }),
   );
-  const extraActions = new Set(getExtraAvailableActionsForRuleEditor());
+  const extraActions = new Set(
+    getExtraAvailableActionsForRuleEditor({
+      existingActionTypes,
+      integrationActionsEnabled,
+    }),
+  );
 
   return [
     {
@@ -1031,6 +944,15 @@ export function getRuleActionTypeOptions({
           {
             label: ACTION_TYPE_LABELS[ActionType.CALL_WEBHOOK],
             value: ActionType.CALL_WEBHOOK,
+          },
+        ]
+      : []),
+    ...(extraActions.has(ActionType.INTEGRATION)
+      ? [
+          {
+            label: ACTION_TYPE_LABELS[ActionType.INTEGRATION],
+            value: ActionType.INTEGRATION,
+            dividerBefore: true,
           },
         ]
       : []),

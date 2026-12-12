@@ -2,7 +2,6 @@ import {
   APICallError,
   type ModelMessage,
   type Tool,
-  type ToolExecutionOptions,
   type ToolSet,
   ToolLoopAgent,
   type JSONValue,
@@ -14,16 +13,17 @@ import {
   RetryError,
   streamText,
   smoothStream,
-  stepCountIs,
-  type StreamTextOnFinishCallback,
-  type StreamTextOnStepFinishCallback,
+  isStepCount,
+  type StreamTextOnEndCallback,
+  type GenerateTextOnStepEndCallback,
   type PrepareStepFunction,
   type StopCondition,
   NoObjectGeneratedError,
   TypeValidationError,
+  type Experimental_Steering,
 } from "ai";
-import type { LanguageModelV3 } from "@ai-sdk/provider";
-import { withTracing } from "@posthog/ai/vercel";
+import type { LanguageModelV4 } from "@ai-sdk/provider";
+import { captureAiGeneration } from "@posthog/ai";
 import { jsonrepair } from "jsonrepair";
 import { saveAiUsage } from "@/utils/usage";
 import type { EmailAccountWithAI, UserAIFields } from "@/utils/llms/types";
@@ -35,9 +35,11 @@ import {
 import {
   attachLlmRepairMetadata,
   captureException,
+  getAIApiCallError,
   isAnthropicInsufficientBalanceError,
   isContentFilterRefusal,
   isIncorrectAPIKeyError,
+  isGeminiSpendingCapError,
   isInsufficientCreditsError,
   isInvalidAIModelError,
   type LlmRepairMetadata,
@@ -56,11 +58,18 @@ import {
 } from "@/utils/llms/model";
 import { getModelForUseCase, type LlmUseCase } from "@/utils/llms/use-cases";
 import {
+  buildCachedSystemMessages,
+  getSystemCacheProviderOptions,
+} from "@/utils/llms/caching";
+import {
   assertTrialAiUsageAllowed,
   shouldForceNanoModel,
 } from "@/utils/llms/model-usage-guard";
 import { Provider } from "@/utils/llms/config";
-import { createClaudeCodeLanguageModelWithBridgedTools } from "@/utils/llms/cli-provider";
+import {
+  createCliLanguageModelWithTools,
+  supportsCliToolBridge,
+} from "@/utils/llms/cli-provider";
 import {
   appendOllamaOnlySystemGuidance,
   OLLAMA_STRUCTURED_OUTPUT_GUIDANCE,
@@ -89,11 +98,11 @@ const logger = createScopedLogger("llms");
 
 const MAX_LOG_LENGTH = 200;
 
-// The Claude Code CLI provider drops AI SDK tools at the LanguageModelV3
-// boundary. Route tool-bearing calls through the package's MCP bridge so the
-// CLI can execute them locally; clear `tools` so the AI SDK does not also try
-// to drive them. No-op for every other provider and for tool-less calls.
-async function bridgeClaudeCodeToolsIfNeeded<T extends Record<string, Tool>>({
+// CLI providers drop AI SDK tools at the LanguageModelV4 boundary. Route
+// tool-bearing calls through the CLI's tool bridge so it can execute them
+// locally; clear `tools` so the AI SDK does not also try to drive them. No-op
+// for providers without a bridge and for tool-less calls.
+async function bridgeCliToolsIfNeeded<T extends Record<string, Tool>>({
   provider,
   modelName,
   model,
@@ -102,16 +111,15 @@ async function bridgeClaudeCodeToolsIfNeeded<T extends Record<string, Tool>>({
 }: {
   provider: string;
   modelName: string;
-  model: LanguageModelV3;
+  model: LanguageModelV4;
   tools: T | undefined;
   activeTools?: Array<string>;
 }): Promise<{
-  model: LanguageModelV3;
+  model: LanguageModelV4;
   tools: T | undefined;
   bridged: boolean;
 }> {
-  if (provider !== Provider.CLAUDE_CODE)
-    return { model, tools, bridged: false };
+  if (!supportsCliToolBridge(provider)) return { model, tools, bridged: false };
   if (!tools || Object.keys(tools).length === 0) {
     return { model, tools, bridged: false };
   }
@@ -129,7 +137,8 @@ async function bridgeClaudeCodeToolsIfNeeded<T extends Record<string, Tool>>({
     return { model, tools: undefined, bridged: true };
   }
 
-  const bridged = await createClaudeCodeLanguageModelWithBridgedTools({
+  const bridged = await createCliLanguageModelWithTools({
+    provider,
     modelName,
     tools: toolsToBridge as unknown as Record<
       string,
@@ -179,6 +188,7 @@ type LlmFallbackFailureCategory =
   | "network"
   | "rate_limit"
   | "server_error"
+  | "validation"
   | "unknown";
 
 type LlmFallbackFailure = {
@@ -189,8 +199,8 @@ type LlmFallbackFailure = {
 
 type ProviderCostSource =
   | "openrouter_usage"
-  | "openrouter_usage_with_step_fallback"
-  | "openrouter_step_usage_sum";
+  | "openrouter_step_usage_sum"
+  | "perplexity_usage";
 
 type UsageMetadata = {
   providerReportedCost?: number;
@@ -208,18 +218,22 @@ type LlmEmailAccount = {
 };
 
 export type ToolCallAgentResolvedModel = {
-  excludedTools: string[];
   modelName?: string;
   provider: string;
   providerOptions: LLMProviderOptions;
-  replacedTools: string[];
 };
 
 const commonOptions: {
-  experimental_telemetry: { isEnabled: boolean };
+  telemetry: { isEnabled: boolean };
+  allowSystemInMessages: true;
   headers?: Record<string, string>;
   providerOptions?: LLMProviderOptions;
-} = { experimental_telemetry: { isEnabled: true } };
+} = {
+  telemetry: { isEnabled: true },
+  // Chat, cache breakpoints, and prompt hardening still put system
+  // instructions in the messages array. AI SDK 7 rejects that unless opted in.
+  allowSystemInMessages: true,
+};
 
 type ModelRouteSelection =
   | { modelType?: ModelType; useCase?: never }
@@ -240,8 +254,8 @@ type BaseStreamOptions = ModelRouteSelection & {
 
 type ChatCompletionStreamOptions = BaseStreamOptions & {
   tools?: Record<string, Tool>;
-  onFinish?: StreamTextOnFinishCallback<Record<string, Tool>>;
-  onStepFinish?: StreamTextOnStepFinishCallback<Record<string, Tool>>;
+  onEnd?: StreamTextOnEndCallback<Record<string, Tool>>;
+  onStepEnd?: GenerateTextOnStepEndCallback<Record<string, Tool>>;
 };
 
 type ToolCallAgentStreamOptions = BaseStreamOptions & {
@@ -249,10 +263,13 @@ type ToolCallAgentStreamOptions = BaseStreamOptions & {
   activeTools?: Array<string>;
   prepareStep?: PrepareStepFunction<Record<string, Tool>>;
   stopWhen?: StopCondition<Record<string, Tool>>;
-  onFinish?: StreamTextOnFinishCallback<Record<string, Tool>>;
-  onStepFinish?: StreamTextOnStepFinishCallback<Record<string, Tool>>;
+  onEnd?: StreamTextOnEndCallback<Record<string, Tool>>;
+  onStepEnd?: GenerateTextOnStepEndCallback<Record<string, Tool>>;
   onModelResolved?: (resolvedModel: ToolCallAgentResolvedModel) => void;
+  // Called once per model attempt; steering objects are single-use.
+  createSteering?: () => Experimental_Steering;
   temperature?: number;
+  abortSignal?: AbortSignal;
 };
 
 export function createGenerateText({
@@ -260,12 +277,14 @@ export function createGenerateText({
   label,
   modelOptions,
   promptHardening,
+  redactLogs = false,
   onModelUsed,
 }: {
   emailAccount: LlmEmailAccount;
   label: string;
   modelOptions: ReturnType<typeof getModel>;
   promptHardening: PromptHardening;
+  redactLogs?: boolean;
   onModelUsed?: (candidate: {
     provider: string;
     modelName: string;
@@ -284,11 +303,14 @@ export function createGenerateText({
 
     const generate = async (candidate: ResolvedModel) => {
       const systemText = applyPromptHardeningToSystem({
-        system: typeof options.system === "string" ? options.system : undefined,
+        instructions:
+          typeof options.instructions === "string"
+            ? options.instructions
+            : undefined,
         promptHardening,
       });
       const protectedOptions = enforceSensitiveDataPolicy({
-        options: { ...options, system: systemText },
+        options: { ...options, instructions: systemText },
         policy: emailAccount.sensitiveDataPolicy,
         logger,
         label,
@@ -303,20 +325,21 @@ export function createGenerateText({
         emailAccountId: emailAccount.id,
       });
 
-      logger.trace("Generating text", {
-        label,
-        promptHardening,
-        system: redactSensitiveContentForLogging(
-          typeof protectedOptions.system === "string"
-            ? protectedOptions.system
-            : undefined,
-        )?.slice(0, MAX_LOG_LENGTH),
-        prompt: redactSensitiveContentForLogging(
-          typeof protectedOptions.prompt === "string"
-            ? protectedOptions.prompt
-            : undefined,
-        )?.slice(0, MAX_LOG_LENGTH),
-      });
+      if (!redactLogs)
+        logger.trace("Generating text", {
+          label,
+          promptHardening,
+          instructions: redactSensitiveContentForLogging(
+            typeof protectedOptions.instructions === "string"
+              ? protectedOptions.instructions
+              : undefined,
+          )?.slice(0, MAX_LOG_LENGTH),
+          prompt: redactSensitiveContentForLogging(
+            typeof protectedOptions.prompt === "string"
+              ? protectedOptions.prompt
+              : undefined,
+          )?.slice(0, MAX_LOG_LENGTH),
+        });
 
       const providerOptions = buildProviderOptions({
         provider: candidate.provider,
@@ -331,7 +354,7 @@ export function createGenerateText({
         emailAccountId: emailAccount.id,
       });
 
-      const bridged = await bridgeClaudeCodeToolsIfNeeded({
+      const bridged = await bridgeCliToolsIfNeeded({
         provider: candidate.provider,
         modelName: candidate.modelName,
         model: candidate.model,
@@ -347,9 +370,7 @@ export function createGenerateText({
           ...protectedRequestOptions,
           ...(bridged.tools ? { tools: bridged.tools } : {}),
           ...commonOptions,
-          providerOptions,
-          model: withPosthogTracing({
-            model: bridged.model,
+          telemetry: buildLlmTelemetry({
             userEmail: emailAccount.email,
             userId: emailAccount.userId,
             emailAccountId: emailAccount.id,
@@ -357,6 +378,8 @@ export function createGenerateText({
             provider: candidate.provider,
             modelName: candidate.modelName,
           }),
+          providerOptions,
+          model: bridged.model,
         },
         ...restArgs,
       );
@@ -380,7 +403,7 @@ export function createGenerateText({
         modelName: candidate.modelName,
       });
 
-      if (options.tools) {
+      if (options.tools && !redactLogs) {
         const toolCallInput = result.toolCalls?.[0]?.input;
         logger.trace("Result", {
           label,
@@ -397,7 +420,8 @@ export function createGenerateText({
 
       try {
         return await withLLMRetry(
-          () => withNetworkRetry(() => generate(candidate), { label }),
+          () =>
+            withNetworkRetry(() => generate(candidate), { label, redactLogs }),
           { label },
         );
       } catch (error) {
@@ -410,7 +434,7 @@ export function createGenerateText({
             model: candidate.modelName,
             fallbackProvider: nextCandidate.provider,
             fallbackModel: nextCandidate.modelName,
-            error,
+            ...getLlmErrorLogFields(error, redactLogs),
           });
           continue;
         }
@@ -423,6 +447,7 @@ export function createGenerateText({
           label,
           candidate.modelName,
           effectiveModelOptions.hasUserApiKey,
+          redactLogs,
         );
         throw error;
       }
@@ -437,12 +462,15 @@ export function createGenerateObject({
   label,
   modelOptions,
   promptHardening,
+  cacheSystemPrompt,
   onModelUsed,
 }: {
   emailAccount: LlmEmailAccount;
   label: string;
   modelOptions: ReturnType<typeof getModel>;
   promptHardening: PromptHardening;
+  // Only set when the system prompt is stable across requests for an account.
+  cacheSystemPrompt?: boolean;
   onModelUsed?: (candidate: {
     provider: string;
     modelName: string;
@@ -474,12 +502,15 @@ export function createGenerateObject({
 
     const generate = async (candidate: ResolvedModel) => {
       const systemText = applyPromptHardeningToSystem({
-        system: typeof options.system === "string" ? options.system : undefined,
+        instructions:
+          typeof options.instructions === "string"
+            ? options.instructions
+            : undefined,
         promptHardening,
       });
       const protectedOptions = appendOllamaOnlySystemGuidance(
         enforceSensitiveDataPolicy({
-          options: { ...options, system: systemText },
+          options: { ...options, instructions: systemText },
           policy: emailAccount.sensitiveDataPolicy,
           logger,
           label,
@@ -493,9 +524,9 @@ export function createGenerateObject({
       logger.trace("Generating object", {
         label,
         promptHardening,
-        system: redactSensitiveContentForLogging(
-          typeof protectedOptions.system === "string"
-            ? protectedOptions.system
+        instructions: redactSensitiveContentForLogging(
+          typeof protectedOptions.instructions === "string"
+            ? protectedOptions.instructions
             : undefined,
         )?.slice(0, MAX_LOG_LENGTH),
         prompt: redactSensitiveContentForLogging(
@@ -509,8 +540,8 @@ export function createGenerateObject({
       // `prompt` string) are out of scope; scanning every message for
       // the literal "JSON" would be brittle and noisy.
       const systemIncludesJson =
-        typeof protectedOptions.system === "string" &&
-        protectedOptions.system.includes("JSON");
+        typeof protectedOptions.instructions === "string" &&
+        protectedOptions.instructions.includes("JSON");
       if (
         !systemIncludesJson &&
         typeof protectedOptions.prompt === "string" &&
@@ -532,8 +563,18 @@ export function createGenerateObject({
         emailAccountId: emailAccount.id,
       });
 
+      // Built after hardening and DLP so the cached bytes match what the provider sees.
+      const cacheOverrides = cacheSystemPrompt
+        ? buildSystemPromptCacheOverrides({
+            protectedOptions,
+            providerOptions,
+            provider: candidate.provider,
+            cacheKey: emailAccount.id,
+          })
+        : undefined;
+
       const request = {
-        experimental_repairText: async ({ text }: { text: string }) => {
+        repairText: async ({ text }: { text: string }) => {
           logger.info("Repairing text", { label });
           const repairResult = repairObjectText(text, label);
           latestRepairAttempt = repairResult.attempt;
@@ -541,9 +582,7 @@ export function createGenerateObject({
         },
         ...protectedOptions,
         ...commonOptions,
-        providerOptions,
-        model: withPosthogTracing({
-          model: candidate.model,
+        telemetry: buildLlmTelemetry({
           userEmail: emailAccount.email,
           userId: emailAccount.userId,
           emailAccountId: emailAccount.id,
@@ -551,6 +590,9 @@ export function createGenerateObject({
           provider: candidate.provider,
           modelName: candidate.modelName,
         }),
+        providerOptions,
+        model: candidate.model,
+        ...(cacheOverrides ?? {}),
       } as unknown as Parameters<
         typeof generateObject<SCHEMA, OUTPUT, RESULT>
       >[0];
@@ -721,8 +763,8 @@ export async function chatCompletionStream(
     usageLabel: label,
     providerOptions: requestProviderOptions,
     sensitiveDataPolicy,
-    onFinish,
-    onStepFinish,
+    onEnd,
+    onStepEnd,
   } = options;
   const { modelOptions, modelCandidates } = await resolveModelCandidates({
     modelOptions: getModelOptionsForRoute(options),
@@ -764,33 +806,31 @@ export async function chatCompletionStream(
       userId,
       emailAccountId,
     });
-    const bridgedChat = await bridgeClaudeCodeToolsIfNeeded({
+    const bridgedChat = await bridgeCliToolsIfNeeded({
       provider: candidate.provider,
       modelName: candidate.modelName,
       model: candidate.model,
       tools: protectedChatTools,
     });
-    const model = withPosthogTracing({
-      model: bridgedChat.model,
-      userEmail,
-      userId,
-      emailAccountId,
-      label,
-      provider: candidate.provider,
-      modelName: candidate.modelName,
-    });
-
     try {
       return streamText({
-        model,
+        model: bridgedChat.model,
         messages: protectedMessages as ModelMessage[],
         tools: bridgedChat.tools,
-        stopWhen: maxSteps ? stepCountIs(maxSteps) : undefined,
+        stopWhen: maxSteps ? isStepCount(maxSteps) : undefined,
         ...commonOptions,
+        telemetry: buildLlmTelemetry({
+          userEmail,
+          userId,
+          emailAccountId,
+          label,
+          provider: candidate.provider,
+          modelName: candidate.modelName,
+        }),
         providerOptions: providerOptions,
         experimental_transform: smoothStream({ chunking: "word" }),
-        onStepFinish,
-        onFinish: async (result) => {
+        onStepEnd,
+        onEnd: async (result) => {
           const usagePromise = saveUsageWithMetadata({
             result,
             usage: result.usage,
@@ -803,12 +843,12 @@ export async function chatCompletionStream(
             hasUserApiKey: modelOptions.hasUserApiKey,
           });
 
-          const finishPromise = onFinish?.(result);
+          const finishPromise = onEnd?.(result);
 
           try {
             await Promise.all([usagePromise, finishPromise]);
           } catch (error) {
-            logger.error("Error in onFinish callback", {
+            logger.error("Error in onEnd callback", {
               label,
               userEmail,
               error,
@@ -875,11 +915,13 @@ export async function toolCallAgentStream(options: ToolCallAgentStreamOptions) {
     userEmail,
     usageLabel: label,
     providerOptions: requestProviderOptions,
-    onFinish,
-    onStepFinish,
+    onEnd,
+    onStepEnd,
     onModelResolved,
     sensitiveDataPolicy,
+    createSteering,
     temperature,
+    abortSignal,
   } = options;
   const { modelOptions, modelCandidates } = await resolveModelCandidates({
     modelOptions: getModelOptionsForRoute(options),
@@ -915,70 +957,48 @@ export async function toolCallAgentStream(options: ToolCallAgentStreamOptions) {
       emailAccountId,
     });
     const candidateTools = wrapToolsWithSensitiveDataPolicy({
-      tools,
+      tools: skipToolsAfterAbort(tools, abortSignal),
       policy: sensitiveDataPolicy,
       label,
       userId,
       emailAccountId,
     });
-    const bridgedAgent = await bridgeClaudeCodeToolsIfNeeded({
+    const bridgedAgent = await bridgeCliToolsIfNeeded({
       provider: candidate.provider,
       modelName: candidate.modelName,
       model: candidate.model,
       tools: candidateTools,
       activeTools,
     });
-    const model = withPosthogTracing({
-      model: bridgedAgent.model,
-      userEmail,
-      userId,
-      emailAccountId,
-      label,
-      provider: candidate.provider,
-      modelName: candidate.modelName,
-    });
-    const excludedTools: string[] = [];
-    const replacedTools: string[] = [];
-
-    if (replacedTools.length > 0) {
-      logger.warn("Replacing incompatible tools for model", {
-        provider: candidate.provider,
-        modelName: candidate.modelName,
-        replacedTools,
-      });
-    }
-
-    if (excludedTools.length > 0) {
-      logger.warn("Excluding unsupported tools for model", {
-        provider: candidate.provider,
-        modelName: candidate.modelName,
-        excludedTools,
-      });
-    }
-
     onModelResolved?.({
       provider: candidate.provider,
       modelName: candidate.modelName,
       providerOptions,
-      replacedTools,
-      excludedTools,
     });
 
     const agent = new ToolLoopAgent({
-      model,
+      model: bridgedAgent.model,
       tools: bridgedAgent.tools,
       activeTools: bridgedAgent.bridged
         ? undefined
         : (activeTools as Array<keyof typeof candidateTools> | undefined),
       prepareStep,
-      stopWhen: stopWhen ?? (maxSteps ? stepCountIs(maxSteps) : undefined),
+      stopWhen: stopWhen ?? (maxSteps ? isStepCount(maxSteps) : undefined),
       temperature,
       ...commonOptions,
+      telemetry: buildLlmTelemetry({
+        userEmail,
+        userId,
+        emailAccountId,
+        label,
+        provider: candidate.provider,
+        modelName: candidate.modelName,
+      }),
       providerOptions,
-      onFinish: async (result) => {
+      onEnd: async (result) => {
         const usagePromise = saveUsageWithMetadata({
           result,
-          usage: result.totalUsage,
+          usage: result.usage,
           userId,
           email: userEmail,
           emailAccountId,
@@ -988,16 +1008,16 @@ export async function toolCallAgentStream(options: ToolCallAgentStreamOptions) {
           hasUserApiKey: modelOptions.hasUserApiKey,
         });
 
-        const finishPromise = onFinish?.(
+        const finishPromise = onEnd?.(
           result as Parameters<
-            NonNullable<StreamTextOnFinishCallback<Record<string, Tool>>>
+            NonNullable<StreamTextOnEndCallback<Record<string, Tool>>>
           >[0],
         );
 
         try {
           await Promise.all([usagePromise, finishPromise]);
         } catch (error) {
-          logger.error("Error in onFinish callback", {
+          logger.error("Error in onEnd callback", {
             label,
             userEmail,
             error,
@@ -1015,17 +1035,13 @@ export async function toolCallAgentStream(options: ToolCallAgentStreamOptions) {
       return await agent.stream({
         messages: protectedMessages as ModelMessage[],
         experimental_transform: smoothStream({ chunking: "word" }),
-        onStepFinish: onStepFinish
-          ? async (stepResult) => {
-              await onStepFinish(
-                stepResult as Parameters<
-                  NonNullable<
-                    StreamTextOnStepFinishCallback<Record<string, Tool>>
-                  >
-                >[0],
-              );
-            }
-          : undefined,
+        // Bridged CLI models run their tools themselves and ignore
+        // activeTools, so a steered tool-free step can't be enforced there.
+        experimental_steering: bridgedAgent.bridged
+          ? undefined
+          : createSteering?.(),
+        onStepEnd,
+        abortSignal,
       });
     } catch (error) {
       if (nextCandidate && shouldFallbackToNextModel(error)) {
@@ -1072,6 +1088,35 @@ function getModelOptionsForRoute({
     : getModel(userAi, modelType);
 }
 
+// An abort ends the stream but still runs tool calls the model had already
+// emitted, so check before each call to keep a stopped run from acting.
+function skipToolsAfterAbort<TTools extends ToolSet | undefined>(
+  tools: TTools,
+  abortSignal: AbortSignal | undefined,
+): TTools {
+  if (!tools || !abortSignal) return tools;
+
+  const guardedTools: ToolSet = { ...tools };
+
+  for (const [toolName, toolDefinition] of Object.entries(guardedTools)) {
+    const execute = toolDefinition.execute;
+    if (!execute) continue;
+
+    guardedTools[toolName] = {
+      ...toolDefinition,
+      execute(
+        input: Parameters<NonNullable<typeof execute>>[0],
+        options: Parameters<NonNullable<typeof execute>>[1],
+      ) {
+        abortSignal.throwIfAborted();
+        return execute.call(toolDefinition, input, options);
+      },
+    } as ToolSet[string];
+  }
+
+  return guardedTools as TTools;
+}
+
 function wrapToolsWithSensitiveDataPolicy<TTools extends ToolSet | undefined>({
   tools,
   policy,
@@ -1095,7 +1140,10 @@ function wrapToolsWithSensitiveDataPolicy<TTools extends ToolSet | undefined>({
 
     protectedTools[toolName] = {
       ...toolDefinition,
-      execute(input: unknown, options: ToolExecutionOptions) {
+      execute(
+        input: Parameters<NonNullable<typeof execute>>[0],
+        options: Parameters<NonNullable<typeof execute>>[1],
+      ) {
         const output = execute.call(toolDefinition, input, options);
 
         if (isAsyncIterable(output)) {
@@ -1167,28 +1215,90 @@ async function handleError(
   label: string,
   modelName: string,
   hasUserApiKey: boolean,
+  redactLogs = false,
 ) {
-  const isUserKeyInsufficientCredits =
-    hasUserApiKey &&
-    APICallError.isInstance(error) &&
-    isInsufficientCreditsError(error);
+  const apiError = hasUserApiKey ? getAIApiCallError(error) : null;
+  // Only the user's own key or model can be misconfigured in a way they fix.
+  // On our key the same failures are operator problems, so they stay errors
+  // and reach Sentry.
+  const isUserModelUnavailable =
+    !!apiError &&
+    // Model calls only 404 when the model (or the endpoint serving it) is
+    // gone, e.g. retired OpenRouter and Gemini models.
+    (apiError.statusCode === 404 || isInvalidAIModelError(apiError));
+  const isUserOutOfCredits =
+    !!apiError &&
+    (isInsufficientCreditsError(apiError) ||
+      isGeminiSpendingCapError(apiError) ||
+      isAnthropicInsufficientBalanceError(apiError));
+  const isUserAiConfigError =
+    !!apiError &&
+    (isIncorrectAPIKeyError(apiError) ||
+      isAPIKeyDeactivatedError(apiError) ||
+      isUserModelUnavailable ||
+      isUserOutOfCredits);
 
-  if (isUserKeyInsufficientCredits) {
-    logger.warn("User API key has insufficient credits", {
-      userId,
-      emailAccountId,
-      label,
-      modelName,
-    });
+  const logContext = {
+    ...getLlmErrorLogFields(error, redactLogs),
+    userId,
+    userEmail,
+    emailAccountId,
+    label,
+    modelName,
+  };
+  if (isUserAiConfigError) {
+    logger.warn("Error in LLM call", logContext);
   } else {
-    logger.error("Error in LLM call", {
-      error,
+    logger.error("Error in LLM call", logContext);
+  }
+
+  const notifyUser = async (
+    errorType: PersistedErrorType,
+    errorMessage: string,
+  ) => {
+    markAsHandledUserKeyError(error);
+    await addUserErrorMessageWithNotification({
       userId,
       userEmail,
       emailAccountId,
-      label,
-      modelName,
+      errorType,
+      errorMessage,
+      logger,
     });
+  };
+
+  if (apiError && isIncorrectAPIKeyError(apiError)) {
+    return await notifyUser(
+      ErrorType.INCORRECT_API_KEY,
+      "Your AI API key is invalid. Please update it in your settings.",
+    );
+  }
+
+  if (isUserModelUnavailable) {
+    await notifyUser(
+      ErrorType.INVALID_AI_MODEL,
+      "The AI model you specified does not exist or is unavailable. Please check your settings.",
+    );
+    const safeError = new SafeError(
+      "The AI model you specified does not exist or is unavailable. Please update your AI settings.",
+    );
+    markAsHandledUserKeyError(safeError);
+    throw safeError;
+  }
+
+  if (apiError && isAPIKeyDeactivatedError(apiError)) {
+    return await notifyUser(
+      ErrorType.API_KEY_DEACTIVATED,
+      "Your AI API key has been deactivated. Please update it in your settings.",
+    );
+  }
+
+  // Exhausted balances can arrive as retryable 429s, which apiError unwraps.
+  if (isUserOutOfCredits) {
+    return await notifyUser(
+      ErrorType.INSUFFICIENT_CREDITS,
+      "Your AI provider account has insufficient credits. Please add credits or update your API key in settings.",
+    );
   }
 
   if (RetryError.isInstance(error) && isAiQuotaExceededError(error)) {
@@ -1201,57 +1311,6 @@ async function handleError(
         "Your AI provider has rejected requests due to rate limits or quota. Please check your provider account if this persists.",
       logger,
     });
-  }
-
-  if (APICallError.isInstance(error)) {
-    const notifyUser = async (
-      errorType: PersistedErrorType,
-      errorMessage: string,
-    ) => {
-      if (hasUserApiKey) markAsHandledUserKeyError(error);
-      await addUserErrorMessageWithNotification({
-        userId,
-        userEmail,
-        emailAccountId,
-        errorType,
-        errorMessage,
-        logger,
-      });
-    };
-
-    if (isIncorrectAPIKeyError(error)) {
-      return await notifyUser(
-        ErrorType.INCORRECT_API_KEY,
-        "Your AI API key is invalid. Please update it in your settings.",
-      );
-    }
-
-    if (isInvalidAIModelError(error)) {
-      await notifyUser(
-        ErrorType.INVALID_AI_MODEL,
-        "The AI model you specified does not exist or is unavailable. Please check your settings.",
-      );
-      throw new SafeError(
-        "The AI model you specified does not exist or is unavailable. Please update your AI settings.",
-      );
-    }
-
-    if (isAPIKeyDeactivatedError(error)) {
-      return await notifyUser(
-        ErrorType.API_KEY_DEACTIVATED,
-        "Your AI API key has been deactivated. Please update it in your settings.",
-      );
-    }
-
-    if (
-      isAnthropicInsufficientBalanceError(error) ||
-      (isInsufficientCreditsError(error) && hasUserApiKey)
-    ) {
-      return await notifyUser(
-        ErrorType.INSUFFICIENT_CREDITS,
-        "Your AI provider account has insufficient credits. Please add credits or update your API key in settings.",
-      );
-    }
   }
 }
 
@@ -1394,10 +1453,24 @@ function getResolvedModelKey({ provider, modelName }: ResolvedModel): string {
   return `${provider}:${modelName}`;
 }
 
+function getLlmErrorLogFields(error: unknown, redactLogs: boolean) {
+  if (!redactLogs) return { error };
+
+  const category = getLlmFallbackFailureCategory(error);
+  return {
+    error: "[redacted]",
+    category:
+      category === "unknown" && getAIApiCallError(error)
+        ? "api_error"
+        : category,
+  };
+}
+
 function getLlmFallbackFailureCategory(
   error: unknown,
 ): LlmFallbackFailureCategory {
   if (isContentFilterRefusal(error)) return "content_filter";
+  if (isStructuredOutputValidationError(error)) return "validation";
 
   const errorInfo = extractLLMErrorInfo(error);
   if (
@@ -1412,14 +1485,30 @@ function getLlmFallbackFailureCategory(
   return "unknown";
 }
 
+function isStructuredOutputValidationError(error: unknown): boolean {
+  const unwrappedError = (error as { error?: unknown })?.error ?? error;
+  return (
+    TypeValidationError.isInstance(unwrappedError) ||
+    (NoObjectGeneratedError.isInstance(unwrappedError) &&
+      TypeValidationError.isInstance(unwrappedError.cause))
+  );
+}
+
 function shouldFallbackToNextModel(error: unknown): boolean {
+  const unwrappedError = (error as { error?: unknown })?.error ?? error;
+
   if (RetryError.isInstance(error) && isAiQuotaExceededError(error)) {
     return true;
   }
 
   if (isContentFilterRefusal(error)) return true;
 
-  if (APICallError.isInstance(error) && isInvalidAIModelError(error)) {
+  if (isStructuredOutputValidationError(error)) return true;
+
+  if (
+    APICallError.isInstance(unwrappedError) &&
+    isInvalidAIModelError(unwrappedError)
+  ) {
     return true;
   }
 
@@ -1427,6 +1516,46 @@ function shouldFallbackToNextModel(error: unknown): boolean {
   if (llmErrorInfo.retryable) return true;
 
   return isTransientNetworkError(error);
+}
+
+function buildSystemPromptCacheOverrides({
+  protectedOptions,
+  providerOptions,
+  provider,
+  cacheKey,
+}: {
+  protectedOptions: { instructions?: unknown; prompt?: unknown };
+  providerOptions: LLMProviderOptions;
+  provider: string;
+  cacheKey: string;
+}):
+  | {
+      messages: ModelMessage[];
+      instructions: undefined;
+      prompt: undefined;
+      providerOptions: LLMProviderOptions;
+    }
+  | undefined {
+  if (
+    typeof protectedOptions.instructions !== "string" ||
+    typeof protectedOptions.prompt !== "string"
+  ) {
+    return;
+  }
+
+  return {
+    messages: buildCachedSystemMessages({
+      system: protectedOptions.instructions,
+      prompt: protectedOptions.prompt,
+      provider,
+    }),
+    instructions: undefined,
+    prompt: undefined,
+    providerOptions: mergeProviderOptions(
+      providerOptions,
+      getSystemCacheProviderOptions(provider, { cacheKey }),
+    ),
+  };
 }
 
 function mergeProviderOptions(
@@ -1754,7 +1883,19 @@ function dedupeRepairCandidates(
 function getUsageMetadata(result: unknown): UsageMetadata {
   const stepCount = getStepCount(result);
   const toolCallCount = getToolCallCount(result);
-  const providerCost = getOpenRouterProviderCost(result);
+  const perplexity = getObjectProperty(
+    getObjectProperty(result, "providerMetadata"),
+    "perplexity",
+  );
+  const perplexityCost = getFiniteNumber(getProperty(perplexity, "cost"));
+  const providerCost =
+    perplexityCost !== undefined
+      ? {
+          providerReportedCost: perplexityCost,
+          providerCostSource: "perplexity_usage" as const,
+          providerUpstreamInferenceCost: undefined,
+        }
+      : getOpenRouterProviderCost(result);
 
   return {
     stepCount,
@@ -1788,6 +1929,11 @@ async function saveUsageWithMetadata({
   hasUserApiKey: boolean;
 }) {
   const usageMetadata = getUsageMetadata(result);
+  const perplexity = getObjectProperty(
+    getObjectProperty(result, "providerMetadata"),
+    "perplexity",
+  );
+  const resolvedModel = getProperty(perplexity, "model");
 
   await saveAiUsage({
     userId,
@@ -1795,7 +1941,10 @@ async function saveUsageWithMetadata({
     emailAccountId,
     usage,
     provider,
-    model,
+    model:
+      provider === "perplexity" && typeof resolvedModel === "string"
+        ? resolvedModel
+        : model,
     label,
     hasUserApiKey,
     providerReportedCost: usageMetadata.providerReportedCost,
@@ -1849,73 +1998,37 @@ function getOpenRouterProviderCost(result: unknown): {
   providerUpstreamInferenceCost?: number;
   providerCostSource?: ProviderCostSource;
 } {
+  // The SDK's top-level providerMetadata only describes the final step, so
+  // per-step usage is the source of truth for multi-step calls.
+  const stepUsages = (getObjectArrayProperty(result, "steps") ?? [])
+    .map(getOpenRouterUsage)
+    .filter((usage) => usage !== null);
+
+  if (stepUsages.length > 0) {
+    return {
+      providerReportedCost: sumDefined(stepUsages.map((usage) => usage.cost)),
+      providerUpstreamInferenceCost: sumDefined(
+        stepUsages.map((usage) => usage.upstreamInferenceCost),
+      ),
+      providerCostSource: "openrouter_step_usage_sum",
+    };
+  }
+
   const directUsage = getOpenRouterUsage(result);
-
-  const steps = getObjectArrayProperty(result, "steps");
-  if (!steps && !directUsage) return {};
-
-  let totalCost = 0;
-  let foundCost = false;
-  let totalUpstreamInferenceCost = 0;
-  let foundUpstreamInferenceCost = false;
-
-  if (steps) {
-    for (const step of steps) {
-      const stepUsage = getOpenRouterUsage(step);
-      if (!stepUsage) continue;
-
-      if (stepUsage.cost !== undefined) {
-        totalCost += stepUsage.cost;
-        foundCost = true;
-      }
-
-      if (stepUsage.upstreamInferenceCost !== undefined) {
-        totalUpstreamInferenceCost += stepUsage.upstreamInferenceCost;
-        foundUpstreamInferenceCost = true;
-      }
-    }
-  }
-
-  const providerReportedCost =
-    directUsage?.cost ?? (foundCost ? totalCost : undefined);
-  const providerUpstreamInferenceCost =
-    directUsage?.upstreamInferenceCost ??
-    (foundUpstreamInferenceCost ? totalUpstreamInferenceCost : undefined);
-
-  if (
-    providerReportedCost === undefined &&
-    providerUpstreamInferenceCost === undefined
-  ) {
-    return {};
-  }
+  if (!directUsage) return {};
 
   return {
-    providerReportedCost,
-    providerUpstreamInferenceCost,
-    providerCostSource: getOpenRouterCostSource({
-      directUsage,
-      usedStepFallback:
-        (directUsage?.cost === undefined && foundCost) ||
-        (directUsage?.upstreamInferenceCost === undefined &&
-          foundUpstreamInferenceCost),
-    }),
+    providerReportedCost: directUsage.cost,
+    providerUpstreamInferenceCost: directUsage.upstreamInferenceCost,
+    providerCostSource: "openrouter_usage",
   };
 }
 
-function getOpenRouterCostSource({
-  directUsage,
-  usedStepFallback,
-}: {
-  directUsage: ReturnType<typeof getOpenRouterUsage>;
-  usedStepFallback: boolean;
-}) {
-  if (directUsage && usedStepFallback) {
-    return "openrouter_usage_with_step_fallback";
-  }
+function sumDefined(values: Array<number | undefined>) {
+  const defined = values.filter((value) => value !== undefined);
+  if (defined.length === 0) return;
 
-  if (directUsage) return "openrouter_usage";
-
-  return "openrouter_step_usage_sum";
+  return defined.reduce((total, value) => total + value, 0);
 }
 
 function getOpenRouterUsage(value: unknown): {
@@ -1925,10 +2038,10 @@ function getOpenRouterUsage(value: unknown): {
   const providerMetadata = getObjectProperty(value, "providerMetadata");
   const openRouterMetadata = getObjectProperty(providerMetadata, "openrouter");
   const usage = getObjectProperty(openRouterMetadata, "usage");
-  const costDetails = getObjectProperty(usage, "cost_details");
+  const costDetails = getObjectProperty(usage, "costDetails");
   const cost = getFiniteNumber(getProperty(usage, "cost"));
   const upstreamInferenceCost = getFiniteNumber(
-    getProperty(costDetails, "upstream_inference_cost"),
+    getProperty(costDetails, "upstreamInferenceCost"),
   );
 
   if (cost === undefined && upstreamInferenceCost === undefined) return null;
@@ -1983,8 +2096,7 @@ function isJsonObject(
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function withPosthogTracing({
-  model,
+function buildLlmTelemetry({
   userEmail,
   userId,
   emailAccountId,
@@ -1992,7 +2104,6 @@ function withPosthogTracing({
   provider,
   modelName,
 }: {
-  model: LanguageModelV3;
   userEmail: string;
   userId?: string;
   emailAccountId?: string;
@@ -2001,20 +2112,121 @@ function withPosthogTracing({
   modelName: string;
 }) {
   const posthogClient = getPosthogLlmClient();
-  if (!posthogClient) return model;
-  const llmEvalsEnabled = isPosthogLlmEvalApproved(userEmail);
+  if (!posthogClient) return commonOptions.telemetry;
 
-  return withTracing(model, posthogClient, {
-    posthogDistinctId: userEmail,
-    posthogPrivacyMode: !llmEvalsEnabled,
-    posthogProperties: {
-      label,
-      $ai_span_name: label,
-      provider,
-      model: modelName,
-      emailAccountId,
-      llmEvalsEnabled,
-      ...(userId ? { userId } : {}),
+  const llmEvalsEnabled = isPosthogLlmEvalApproved(userEmail);
+  let capturedInput: unknown;
+
+  return {
+    ...commonOptions.telemetry,
+    functionId: label,
+    recordInputs: llmEvalsEnabled,
+    recordOutputs: llmEvalsEnabled,
+    integrations: {
+      onStart(event: unknown) {
+        capturedInput = getTelemetryPrompt(event);
+      },
+      onEnd(event: unknown) {
+        return captureAiGeneration(posthogClient, {
+          distinctId: userEmail,
+          provider,
+          model: modelName,
+          input: capturedInput ?? null,
+          output: getTelemetryOutput(event),
+          usage: toPosthogTokenUsage(event),
+          privacyMode: !llmEvalsEnabled,
+          stopReason: getTelemetryFinishReason(event),
+          properties: {
+            label,
+            $ai_span_name: label,
+            provider,
+            model: modelName,
+            emailAccountId,
+            llmEvalsEnabled,
+            ...(userId ? { userId } : {}),
+          },
+          onError: (error) => {
+            logger.error("Failed to capture PostHog AI generation", {
+              error,
+              label,
+            });
+          },
+        });
+      },
     },
-  });
+  };
+}
+
+function getTelemetryPrompt(event: unknown) {
+  const messages = getProperty(event, "messages");
+  const hasMessages = Array.isArray(messages) && messages.length > 0;
+  const instructions =
+    getProperty(event, "instructions") ?? getProperty(event, "system");
+  const hasInstructions =
+    typeof instructions === "string" && instructions.length > 0;
+  const prompt = getProperty(event, "prompt");
+  const hasPrompt = typeof prompt === "string" && prompt.length > 0;
+
+  if (hasMessages && hasInstructions) {
+    return { instructions, messages };
+  }
+  if (hasMessages) return messages;
+  if (hasPrompt) return prompt;
+  if (hasInstructions) return instructions;
+  return null;
+}
+
+function getTelemetryOutput(event: unknown) {
+  const object = getProperty(event, "object");
+  if (object != null) return object;
+
+  const text = getProperty(event, "text");
+  const hasText = typeof text === "string" && text.length > 0;
+  const toolCalls = getNonEmptyArrayProperty(event, "toolCalls");
+  const toolResults = getNonEmptyArrayProperty(event, "toolResults");
+  const content = getNonEmptyArrayProperty(event, "content");
+
+  if (toolCalls || toolResults || content) {
+    return {
+      ...(hasText ? { text } : {}),
+      ...(toolCalls ? { toolCalls } : {}),
+      ...(toolResults ? { toolResults } : {}),
+      ...(content ? { content } : {}),
+    };
+  }
+
+  return hasText ? text : null;
+}
+
+function getNonEmptyArrayProperty(event: unknown, key: string) {
+  const value = getProperty(event, key);
+  if (!Array.isArray(value) || value.length === 0) return;
+  return value;
+}
+
+function getTelemetryFinishReason(event: unknown) {
+  const finishReason = getProperty(event, "finishReason");
+  return typeof finishReason === "string" ? finishReason : undefined;
+}
+
+function toPosthogTokenUsage(event: unknown) {
+  const usage = getObjectProperty(event, "usage");
+  if (!usage) return;
+
+  return {
+    inputTokens: getFiniteNumber(getProperty(usage, "inputTokens")),
+    outputTokens: getFiniteNumber(getProperty(usage, "outputTokens")),
+    reasoningTokens: getFiniteNumber(
+      getProperty(
+        getObjectProperty(usage, "outputTokenDetails"),
+        "reasoningTokens",
+      ),
+    ),
+    cacheReadInputTokens: getFiniteNumber(
+      getProperty(
+        getObjectProperty(usage, "inputTokenDetails"),
+        "cacheReadTokens",
+      ),
+    ),
+  };
 }

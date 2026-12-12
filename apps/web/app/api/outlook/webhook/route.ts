@@ -10,7 +10,16 @@ import {
 } from "@/utils/webhook/outlook/types";
 import { handleWebhookError } from "@/utils/webhook/error-handler";
 import { runWithBackgroundLoggerFlush } from "@/utils/logger-flush";
-import { getWebhookEmailAccount } from "@/utils/webhook/validate-webhook-account";
+import {
+  cleanupWebhookAccountOnRateLimitSkip,
+  getWebhookEmailAccount,
+} from "@/utils/webhook/validate-webhook-account";
+import { getEmailProviderRateLimitState } from "@/utils/email/rate-limit";
+import { isMicrosoftProvider } from "@/utils/email/provider-types";
+import { catchUpAfterOutlookRateLimit } from "@/utils/outlook/rate-limit-catch-up";
+import { markOutlookRateLimitCatchUp } from "@/utils/redis/outlook-rate-limit-catch-up";
+
+import { notifyMailboxChanged } from "@/utils/mailbox-push";
 
 export const maxDuration = 300;
 
@@ -76,13 +85,15 @@ export const POST = withError("outlook/webhook", async (request) => {
   });
 
   const notifications = body.value;
+  const notifiedAccounts = new Set<string>();
 
   // Process notifications asynchronously using after() to avoid Microsoft webhook timeout
   // Microsoft expects a response within 3 seconds
   after(() =>
     runWithBackgroundLoggerFlush({
       logger,
-      task: () => processNotificationsAsync(notifications, logger),
+      task: () =>
+        processNotificationsAsync(notifications, logger, notifiedAccounts),
       extra: { url: "/api/outlook/webhook" },
     }),
   );
@@ -93,7 +104,15 @@ export const POST = withError("outlook/webhook", async (request) => {
 async function processNotificationsAsync(
   notifications: OutlookWebhookNotification[],
   log: Logger,
+  notifiedAccounts: Set<string>,
 ) {
+  // Microsoft Graph batches multiple notifications for the same subscription
+  // into a single webhook delivery; look up each subscription at most once.
+  const accountsBySubscriptionId = new Map<
+    string,
+    Awaited<ReturnType<typeof getWebhookEmailAccount>>
+  >();
+
   for (const notification of notifications) {
     const { subscriptionId } = notification;
     const logger = log.with({
@@ -103,6 +122,7 @@ async function processNotificationsAsync(
         : {}),
     });
 
+    let emailAccount: Awaited<ReturnType<typeof getWebhookEmailAccount>> = null;
     try {
       if (notification.lifecycleEvent) {
         await processOutlookLifecycleNotification({
@@ -123,24 +143,74 @@ async function processNotificationsAsync(
         changeType: notification.changeType,
       });
 
+      if (accountsBySubscriptionId.has(subscriptionId)) {
+        emailAccount = accountsBySubscriptionId.get(subscriptionId) ?? null;
+      } else {
+        emailAccount = await getWebhookEmailAccount(
+          { watchEmailsSubscriptionId: subscriptionId },
+          logger,
+        );
+        accountsBySubscriptionId.set(subscriptionId, emailAccount);
+      }
+      const resolvedAccount = emailAccount;
+      if (resolvedAccount && !notifiedAccounts.has(resolvedAccount.id)) {
+        notifiedAccounts.add(resolvedAccount.id);
+        // One notification per account per webhook, without waiting on Apple
+        // or delaying later notifications in this batch.
+        after(() =>
+          notifyMailboxChanged({
+            emailAccountId: resolvedAccount.id,
+            logger,
+          }),
+        );
+      }
+      if (
+        resolvedAccount &&
+        (await isOutlookRateLimited(resolvedAccount, logger))
+      ) {
+        continue;
+      }
+
       await processHistoryForUser({
+        preloadedEmailAccount: resolvedAccount,
         subscriptionId,
         resourceData,
+        isNewMessage: notification.changeType === "created",
         logger,
-      });
-    } catch (error) {
-      const emailAccount = await getWebhookEmailAccount(
-        { watchEmailsSubscriptionId: subscriptionId },
-        logger,
-      ).catch((error) => {
-        logger.error("Error getting email account", { error });
-        return null;
       });
 
-      if (emailAccount?.email) {
+      if (resolvedAccount) {
+        after(() =>
+          runWithBackgroundLoggerFlush({
+            logger,
+            task: () =>
+              catchUpAfterOutlookRateLimit({
+                emailAccount: resolvedAccount,
+                logger,
+              }),
+            extra: { operation: "outlook-rate-limit-catch-up" },
+          }),
+        );
+      }
+    } catch (error) {
+      const errorAccount =
+        emailAccount ??
+        (accountsBySubscriptionId.has(subscriptionId)
+          ? (accountsBySubscriptionId.get(subscriptionId) ?? null)
+          : await getWebhookEmailAccount(
+              { watchEmailsSubscriptionId: subscriptionId },
+              logger,
+            ).catch((lookupError) => {
+              logger.error("Error getting email account", {
+                error: lookupError,
+              });
+              return null;
+            }));
+
+      if (errorAccount?.email) {
         await handleWebhookError(error, {
-          email: emailAccount.email,
-          emailAccountId: emailAccount.id,
+          email: errorAccount.email,
+          emailAccountId: errorAccount.id,
           url: "/api/outlook/webhook",
           logger,
         });
@@ -151,4 +221,35 @@ async function processNotificationsAsync(
       }
     }
   }
+}
+
+async function isOutlookRateLimited(
+  emailAccount: NonNullable<Awaited<ReturnType<typeof getWebhookEmailAccount>>>,
+  logger: Logger,
+) {
+  const activeRateLimit = await getEmailProviderRateLimitState({
+    emailAccountId: emailAccount.id,
+    logger,
+  });
+  if (!isMicrosoftProvider(activeRateLimit?.provider)) return false;
+
+  await markOutlookRateLimitCatchUp({
+    emailAccountId: emailAccount.id,
+    since: new Date(),
+    logger,
+  });
+
+  await cleanupWebhookAccountOnRateLimitSkip(emailAccount, logger).catch(
+    (error) => {
+      logger.warn("Failed to cleanup webhook account during rate-limit skip", {
+        error: error instanceof Error ? error.message : error,
+      });
+    },
+  );
+  logger.warn("Skipping Outlook notification due to active rate limit", {
+    emailAccountId: emailAccount.id,
+    retryAt: activeRateLimit.retryAt.toISOString(),
+    rateLimitSource: activeRateLimit.source,
+  });
+  return true;
 }

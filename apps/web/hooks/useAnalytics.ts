@@ -13,9 +13,7 @@ type OnboardingAnalyticsProps = {
   skipped?: boolean;
 };
 
-export function useOnboardingAnalytics(
-  variant: "onboarding" | "welcome" | "onboarding-chat",
-) {
+export function useOnboardingAnalytics(variant: "onboarding" | "welcome") {
   const posthog = usePostHog();
 
   return useMemo(() => {
@@ -82,8 +80,27 @@ export function useOnboardingAnalytics(
 }
 
 export const landingPageAnalytics = {
-  videoClicked: (posthog: PostHog) => {
-    posthog?.capture?.("Landing Page Video Clicked");
+  videoClicked: (posthog: PostHog, videoId: string) => {
+    posthog?.capture?.("Landing Page Video Clicked", { video_id: videoId });
+  },
+  videoStarted: (posthog: PostHog, videoId: string) => {
+    posthog?.capture?.("Landing Page Video Started", { video_id: videoId });
+  },
+  videoProgress: (
+    posthog: PostHog,
+    videoId: string,
+    progressPercent: number,
+  ) => {
+    posthog?.capture?.("Landing Page Video Progress", {
+      video_id: videoId,
+      progress_percent: progressPercent,
+    });
+  },
+  videoCompleted: (posthog: PostHog, videoId: string) => {
+    posthog?.capture?.("Landing Page Video Completed", { video_id: videoId });
+  },
+  videoClosed: (posthog: PostHog, videoId: string) => {
+    posthog?.capture?.("Landing Page Video Closed", { video_id: videoId });
   },
   getStartedClicked: (posthog: PostHog) => {
     posthog?.capture?.("Clicked Get Started");
@@ -97,8 +114,17 @@ export const landingPageAnalytics = {
   signUpClicked: (posthog: PostHog, position?: string) => {
     posthog?.capture?.("Clicked Sign Up", position ? { position } : undefined);
   },
-  pricingCtaClicked: (posthog: PostHog, tier: string, cta: string) => {
-    posthog?.capture?.("Clicked Pricing CTA", { tier, cta });
+  pricingCtaClicked: (
+    posthog: PostHog,
+    properties: {
+      tier: string;
+      cta: string;
+      frequency: "monthly" | "annually";
+      defaultFrequency: "monthly" | "annually";
+      frequencySource: "default" | "user_selected";
+    },
+  ) => {
+    posthog?.capture?.("Clicked Pricing CTA", properties);
   },
   appDownloadClicked: (posthog: PostHog, platform: "ios" | "android") => {
     posthog?.capture?.("Clicked App Download", { platform });

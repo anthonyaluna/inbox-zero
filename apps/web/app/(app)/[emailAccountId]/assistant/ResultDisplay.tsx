@@ -1,10 +1,12 @@
 import groupBy from "lodash/groupBy";
 import sortBy from "lodash/sortBy";
-import { capitalCase } from "capital-case";
-import he from "he";
+import * as he from "he";
+import type { I18n, MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { HoverCard } from "@/components/HoverCard";
 import { Badge } from "@/components/Badge";
-import { conditionTypesToString } from "@/utils/condition";
+import { conditionTypesToString } from "@/app/(app)/[emailAccountId]/assistant/condition-messages";
 import {
   ActionType,
   ExecutedRuleStatus,
@@ -18,12 +20,7 @@ import { useRuleDialog } from "@/app/(app)/[emailAccountId]/assistant/RuleDialog
 import { ThreadSkipHint } from "@/app/(app)/[emailAccountId]/assistant/ThreadSkipHint";
 import { LearnedPatternExclusionHint } from "@/app/(app)/[emailAccountId]/assistant/LearnedPatternExclusionHint";
 import type { RunRulesResult } from "@/utils/ai/choose-rule/run-rules";
-import {
-  getActionDisplay,
-  getActionIcon,
-  getVisibleActions,
-} from "@/utils/action-display";
-import { getActionColor } from "@/components/PlanBadge";
+import { RuleActions } from "@/components/RuleActions";
 import { useAccount } from "@/providers/EmailAccountProvider";
 
 export function ResultsDisplay({
@@ -50,10 +47,16 @@ export function ResultsDisplay({
       {sortedBatches.map(([date, batchResults], batchIndex) => (
         <div key={date}>
           {batchIndex === 1 && sortedBatches.length > 1 && (
-            <div className="my-1 text-xs text-muted-foreground">Previous:</div>
+            <div className="my-1 text-xs text-muted-foreground">
+              <Trans>Previous:</Trans>
+            </div>
           )}
           <div
-            className={showFullContent ? "flex flex-col gap-4" : "flex gap-1"}
+            className={
+              showFullContent
+                ? "flex flex-col gap-4"
+                : "flex flex-wrap gap-1 sm:flex-nowrap"
+            }
           >
             {batchResults.map((result, resultIndex) => (
               <ResultDisplay
@@ -76,6 +79,7 @@ function ResultDisplay({
   result: RunRulesResult;
   showFullContent?: boolean;
 }) {
+  const { i18n } = useLingui();
   const { rule, status } = result;
 
   if (showFullContent) {
@@ -91,21 +95,25 @@ function ResultDisplay({
       content={<ResultDisplayContent result={result} />}
       className="w-max min-w-64 max-w-[min(32rem,calc(100vw-2rem))] overflow-visible"
     >
-      <Badge color={rule ? "green" : "red"} className="whitespace-nowrap">
+      <Badge
+        color={rule ? "green" : "red"}
+        className="whitespace-nowrap max-sm:whitespace-normal max-sm:break-all max-sm:max-w-full"
+      >
         {rule
           ? rule.name
           : status === ExecutedRuleStatus.SKIPPED
-            ? "No match found"
-            : capitalCase(status)}
-        <EyeIcon className="ml-1.5 size-3.5 opacity-70" />
+            ? i18n._(msg`No match found`)
+            : i18n._(EXECUTED_RULE_STATUS_LABELS[status])}
+        <EyeIcon className="ml-1.5 size-3.5 shrink-0 opacity-70" />
       </Badge>
     </HoverCard>
   );
 }
 
 export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
+  const { i18n } = useLingui();
   const { rule, status, reason } = result;
-  const reasonDisplay = getRuleResultReasonDisplay(reason ?? "");
+  const reasonDisplay = getRuleResultReasonDisplay(reason ?? "", i18n);
   const skippedThreadRuleNames =
     result.selectionMetadata?.skippedThreadRuleNames ?? [];
   const learnedPatternExcludedRules =
@@ -120,10 +128,10 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
         {rule ? (
           <>
             {rule.name}
-            <Badge color="blue">{conditionTypesToString(rule)}</Badge>
+            <Badge color="blue">{conditionTypesToString(rule, i18n)}</Badge>
           </>
         ) : (
-          status === ExecutedRuleStatus.SKIPPED && "No match found"
+          status === ExecutedRuleStatus.SKIPPED && <Trans>No match found</Trans>
         )}
       </div>
       <div className="mt-2">
@@ -137,7 +145,7 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
               ruleDialog.onOpen({ ruleId: rule.id });
             }}
           >
-            View matching rule
+            <Trans>View matching rule</Trans>
           </Button>
         )}
       </div>
@@ -145,8 +153,10 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
       <div className="mt-2">
         {result.actionItems?.length ? (
           <>
-            <div className="font-medium text-sm mb-1">Actions:</div>
-            <Actions
+            <div className="font-medium text-sm mb-1">
+              <Trans>Actions:</Trans>
+            </div>
+            <RuleActions
               actions={
                 result.actionItems?.map((action) => ({
                   id: action.id,
@@ -166,7 +176,9 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
             />
           </>
         ) : (
-          <div className="text-muted-foreground text-sm">No actions taken</div>
+          <div className="text-muted-foreground text-sm">
+            <Trans>No actions taken</Trans>
+          </div>
         )}
       </div>
 
@@ -188,7 +200,7 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
         reasonDisplay.actionFailureMessages.length > 0) && (
         <div className="mt-4 space-y-2 bg-muted p-2 rounded-md">
           <div className="font-medium text-sm">
-            Reason for choosing this rule:
+            <Trans>Reason for choosing this rule:</Trans>
           </div>
           {!!reasonDisplay.reason && (
             <MessageText className="whitespace-pre-wrap break-words">
@@ -197,7 +209,9 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
           )}
           {reasonDisplay.actionFailureMessages.length > 0 && (
             <div className="space-y-1">
-              <div className="font-medium text-sm">Action issues:</div>
+              <div className="font-medium text-sm">
+                <Trans>Action issues:</Trans>
+              </div>
               <ul className="list-disc space-y-1 pl-4 text-sm text-slate-700 dark:text-foreground">
                 {reasonDisplay.actionFailureMessages.map((message) => (
                   <li key={message} className="break-words">
@@ -215,69 +229,6 @@ export function ResultDisplayContent({ result }: { result: RunRulesResult }) {
   );
 }
 
-function Actions({
-  actions,
-  provider,
-  labels,
-}: {
-  actions: {
-    id: string;
-    type: ActionType;
-    label?: string | null;
-    labelId?: string | null;
-    folderName?: string | null;
-    content?: string | null;
-    to?: string | null;
-    subject?: string | null;
-    cc?: string | null;
-    bcc?: string | null;
-    url?: string | null;
-  }[];
-  provider: string;
-  labels: Array<{ id: string; name: string }>;
-}) {
-  return (
-    <div className="flex flex-col gap-2 flex-wrap">
-      {getVisibleActions(actions).map((action) => {
-        const Icon = getActionIcon(action.type);
-        const fields = [
-          { key: "to", value: action.to },
-          { key: "cc", value: action.cc },
-          { key: "bcc", value: action.bcc },
-          { key: "subject", value: action.subject },
-          { key: "content", value: action.content },
-          { key: "url", value: action.url },
-        ].filter((field) => field.value);
-
-        return (
-          <div key={action.id} className="flex flex-col gap-1">
-            <Badge
-              color={getActionColor(action.type)}
-              className="w-fit text-nowrap"
-            >
-              <Icon className="size-3 mr-1.5" />
-              {getActionDisplay(action, provider, labels)}
-            </Badge>
-            {fields.length > 0 && (
-              <div className="ml-1 space-y-0.5 text-sm text-muted-foreground">
-                {fields.map((field) => (
-                  <div
-                    key={field.key}
-                    className="whitespace-pre-wrap break-all"
-                  >
-                    <span className="font-medium capitalize">{field.key}:</span>{" "}
-                    {field.value}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 function PrettyConditions({
   rule,
 }: {
@@ -286,27 +237,37 @@ function PrettyConditions({
     "from" | "to" | "subject" | "body" | "instructions" | "conditionalOperator"
   >;
 }) {
-  const conditions: string[] = [];
+  const { t } = useLingui();
+  const conditions: { text: string; isInstructions?: boolean }[] = [];
 
   // Static conditions - grouped with commas
   const staticConditions: string[] = [];
-  if (rule.from) staticConditions.push(`From: ${rule.from}`);
-  if (rule.subject) staticConditions.push(`Subject: "${rule.subject}"`);
-  if (rule.to) staticConditions.push(`To: ${rule.to}`);
-  if (rule.body) staticConditions.push(`Body: "${rule.body}"`);
-  if (staticConditions.length) conditions.push(staticConditions.join(", "));
+  if (rule.from) staticConditions.push(t`From: ${rule.from}`);
+  if (rule.subject) staticConditions.push(t`Subject: "${rule.subject}"`);
+  if (rule.to) staticConditions.push(t`To: ${rule.to}`);
+  if (rule.body) staticConditions.push(t`Body: "${rule.body}"`);
+  if (staticConditions.length)
+    conditions.push({ text: staticConditions.join(", ") });
 
-  // AI condition
-  if (rule.instructions) conditions.push(rule.instructions);
+  if (rule.instructions)
+    conditions.push({ text: rule.instructions, isInstructions: true });
 
   const operator =
-    rule.conditionalOperator === LogicalOperator.AND ? "AND" : "OR";
+    rule.conditionalOperator === LogicalOperator.AND ? t`AND` : t`OR`;
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {conditions.map((condition, index) => (
-        <div key={index} className="flex items-center gap-1.5">
-          <MutedText>{condition}</MutedText>
+        <div key={index} className="flex min-w-0 items-center gap-1.5">
+          <MutedText
+            className={
+              condition.isInstructions
+                ? "line-clamp-2 whitespace-pre-line break-words"
+                : undefined
+            }
+          >
+            {condition.text}
+          </MutedText>
           {index < conditions.length - 1 && (
             <Badge color="purple" className="text-xs">
               {operator}
@@ -318,7 +279,10 @@ function PrettyConditions({
   );
 }
 
-export function getRuleResultReasonDisplay(reason: string): {
+export function getRuleResultReasonDisplay(
+  reason: string,
+  i18n: I18n,
+): {
   reason: string;
   actionFailureMessages: string[];
 } {
@@ -333,7 +297,7 @@ export function getRuleResultReasonDisplay(reason: string): {
       actionFailureMessages.push(
         ...getActionFailureMessages(
           trimmedLine.slice("Action failures:".length),
-        ),
+        ).map((message) => i18n._(message)),
       );
     } else {
       reasonLines.push(trimmedLine);
@@ -409,7 +373,7 @@ function readTagName(value: string, start: number) {
   return tagName;
 }
 
-function getActionFailureMessages(failures: string): string[] {
+function getActionFailureMessages(failures: string): MessageDescriptor[] {
   return failures
     .split(",")
     .map((failure) => failure.trim())
@@ -425,41 +389,68 @@ function getActionFailureMessages(failures: string): string[] {
     });
 }
 
+const EXECUTED_RULE_STATUS_LABELS: Record<
+  ExecutedRuleStatus,
+  MessageDescriptor
+> = {
+  [ExecutedRuleStatus.APPLIED]: msg`Applied`,
+  [ExecutedRuleStatus.APPLYING]: msg`Applying`,
+  [ExecutedRuleStatus.REJECTED]: msg`Rejected`,
+  [ExecutedRuleStatus.PENDING]: msg`Pending`,
+  [ExecutedRuleStatus.SKIPPED]: msg`Skipped`,
+  [ExecutedRuleStatus.ERROR]: msg`Error`,
+};
+
 const ACTION_FAILURE_MESSAGES: Partial<
-  Record<ActionType, { fallback: string; codes: Record<string, string> }>
+  Record<
+    ActionType,
+    { fallback: MessageDescriptor; codes: Record<string, MessageDescriptor> }
+  >
 > = {
   [ActionType.DRAFT_MESSAGING_CHANNEL]: {
-    fallback: "The draft reply action could not be completed.",
+    fallback: msg`The draft reply action could not be completed.`,
     codes: {
-      MESSAGING_DELIVERY_FAILED:
-        "The draft reply could not be sent to the messaging channel.",
-      MISSING_MESSAGING_CHANNEL:
-        "The draft reply action needs a messaging channel.",
+      MESSAGING_DELIVERY_FAILED: msg`The draft reply could not be sent to the messaging channel.`,
+      MISSING_MESSAGING_CHANNEL: msg`The draft reply action needs a messaging channel.`,
     },
   },
   [ActionType.NOTIFY_MESSAGING_CHANNEL]: {
-    fallback: "The messaging channel notification could not be completed.",
+    fallback: msg`The messaging channel notification could not be completed.`,
     codes: {
-      MESSAGING_DELIVERY_FAILED:
-        "The messaging channel notification could not be sent.",
-      MISSING_MESSAGING_CHANNEL:
-        "The messaging channel notification needs a channel.",
+      MESSAGING_DELIVERY_FAILED: msg`The messaging channel notification could not be sent.`,
+      MISSING_MESSAGING_CHANNEL: msg`The messaging channel notification needs a channel.`,
     },
   },
   [ActionType.NOTIFY_SENDER]: {
-    fallback: "The sender notification could not be completed.",
+    fallback: msg`The sender notification could not be completed.`,
     codes: {
-      RESEND_NOT_CONFIGURED:
-        "The sender notification could not be sent because email sending is not configured.",
-      MISSING_SENDER_EMAIL:
-        "The sender notification could not be sent because the sender email could not be found.",
-      SEND_FAILED: "The sender notification could not be sent.",
+      RESEND_NOT_CONFIGURED: msg`The sender notification could not be sent because email sending is not configured.`,
+      MISSING_SENDER_EMAIL: msg`The sender notification could not be sent because the sender email could not be found.`,
+      SEND_FAILED: msg`The sender notification could not be sent.`,
+    },
+  },
+  // Only the action type and error code survive in the stored reason, so this
+  // copy stays integration-neutral. The executor records a message naming the
+  // integration alongside it.
+  [ActionType.INTEGRATION]: {
+    fallback: msg`The integration action could not be completed.`,
+    codes: {
+      INTEGRATION_NOT_CONNECTED: msg`The integration isn't connected. Connect it on the Integrations page.`,
+      MISSING_INTEGRATION_ARGS: msg`The integration action could not run because a required field was empty.`,
+      INTEGRATION_CALL_FAILED: msg`The integration action could not be completed.`,
     },
   },
 };
 
-function getActionFailureMessage(actionType: string, errorCode: string) {
-  const entry = ACTION_FAILURE_MESSAGES[actionType as ActionType];
-  if (!entry) return "An action could not be completed.";
-  return entry.codes[errorCode] ?? entry.fallback;
+function getActionFailureMessage(
+  actionType: string,
+  errorCode: string,
+): MessageDescriptor {
+  const entry = Object.hasOwn(ACTION_FAILURE_MESSAGES, actionType)
+    ? ACTION_FAILURE_MESSAGES[actionType as ActionType]
+    : undefined;
+  if (!entry) return msg`An action could not be completed.`;
+  return Object.hasOwn(entry.codes, errorCode)
+    ? entry.codes[errorCode]
+    : entry.fallback;
 }

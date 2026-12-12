@@ -55,6 +55,7 @@ type OutlookSeedMessage = {
   parent_folder_id: string;
   is_read: boolean;
   is_draft?: boolean;
+  categories?: string[];
   received_date_time: string;
   sent_date_time?: string;
 };
@@ -179,11 +180,17 @@ export async function createOutlookTestHarness({
   email,
   messages,
   categories,
+  folders,
 }: {
   port?: number;
   email: string;
   messages: OutlookSeedMessage[];
   categories?: Array<{ display_name: string; color?: string }>;
+  folders?: Array<{
+    id: string;
+    display_name: string;
+    parent_folder_id?: string;
+  }>;
 }): Promise<OutlookTestHarness> {
   const emulatorPort = port ?? (await getAvailablePort());
   const emulator = await createEmulator({
@@ -200,6 +207,7 @@ export async function createOutlookTestHarness({
           },
         ],
         categories: categories || [],
+        folders: folders || [],
         messages,
       },
     },
@@ -212,13 +220,23 @@ export async function createOutlookTestHarness({
   const graphBaseUrl = "https://graph.microsoft.com/v1.0";
   const emulatorBaseUrl = `${emulator.url}/v1.0`;
 
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url =
       typeof input === "string"
         ? input
         : input instanceof URL
           ? input.href
           : input.url;
+
+    // Emulator IDs already survive folder moves; its API omits Exchange ID translation.
+    if (url === `${graphBaseUrl}/me/translateExchangeIds`) {
+      const { inputIds } = (await new Request(input, init).json()) as {
+        inputIds: string[];
+      };
+      return Response.json({
+        value: inputIds.map((id) => ({ sourceId: id, targetId: id })),
+      });
+    }
 
     if (url.startsWith(graphBaseUrl)) {
       const rewritten = url.replace(graphBaseUrl, emulatorBaseUrl);

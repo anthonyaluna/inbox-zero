@@ -5,6 +5,7 @@ import {
 import { APICallError, NoObjectGeneratedError, RetryError } from "ai";
 import type { FlattenedValidationErrors } from "next-safe-action";
 import {
+  type EmailProviderRateLimitProvider,
   getProviderRateLimitApiErrorType,
   getProviderRateLimitMessageLabel,
   isProviderRateLimitModeError,
@@ -27,6 +28,16 @@ const RATE_LIMIT_MESSAGE_TEMPLATE =
   "{provider} is temporarily limiting requests. Please try again shortly.";
 export const EMAIL_PROVIDER_RATE_LIMIT_MESSAGE =
   "Your email provider is temporarily limiting requests. Please try again shortly.";
+export const UNEXPECTED_ACTION_ERROR_MESSAGE = "An unknown error occurred.";
+
+export function getEmailProviderRateLimitMessage(
+  provider: EmailProviderRateLimitProvider,
+) {
+  return RATE_LIMIT_MESSAGE_TEMPLATE.replace(
+    "{provider}",
+    getProviderRateLimitMessageLabel(provider),
+  );
+}
 
 // biome-ignore lint/suspicious/noExplicitAny: existing loose external shape
 export function isError(value: any): value is ErrorMessage | ZodError {
@@ -57,6 +68,7 @@ export type CaptureExceptionContext = {
   userEmail?: string;
   // biome-ignore lint/suspicious/noExplicitAny: existing loose external shape
   extra?: Record<string, any>;
+  tags?: Record<string, string>;
   sampleRate?: number;
 };
 
@@ -128,6 +140,7 @@ export function captureException(
 
   sentryCaptureException(error, {
     extra: Object.keys(sentryExtra).length > 0 ? sentryExtra : undefined,
+    ...(context.tags && { tags: context.tags }),
   });
 }
 
@@ -161,6 +174,13 @@ export class SafeError extends Error {
   }
 }
 
+export class DraftNotFoundError extends SafeError {
+  constructor(safeMessage: string) {
+    super(safeMessage);
+    this.name = "DraftNotFoundError";
+  }
+}
+
 export class EmailProviderRateLimitError extends Error {
   constructor() {
     super(EMAIL_PROVIDER_RATE_LIMIT_MESSAGE);
@@ -178,8 +198,7 @@ export function isInvalidGrantError(error: unknown): boolean {
 }
 
 export function isGmailInsufficientPermissionsError(error: unknown): boolean {
-  // biome-ignore lint/suspicious/noExplicitAny: existing loose external shape
-  return (error as any)?.errors?.[0]?.reason === "insufficientPermissions";
+  return extractErrorInfo(error).reason === "insufficientPermissions";
 }
 
 export function isGmailRateLimitExceededError(error: unknown): boolean {
@@ -193,6 +212,15 @@ export function isGmailRateLimitExceededError(error: unknown): boolean {
 
 export function isGmailQuotaExceededError(error: unknown): boolean {
   return extractErrorInfo(error).reason === "quotaExceeded";
+}
+
+export const GMAIL_SERVICE_UNAVAILABLE_MESSAGE =
+  "Gmail isn't enabled for this Google account. If it's a work or school account, ask your Google Workspace admin to enable Gmail. Otherwise, set up Gmail for it or connect a different account, then try again.";
+
+// Only the explicit message is reliable: a bare failedPrecondition is also
+// returned for transient failures on mailboxes where Gmail is enabled.
+export function isGmailServiceUnavailableError(error: unknown): boolean {
+  return /mail service not enabled/i.test(extractErrorInfo(error).errorMessage);
 }
 
 export function isIncorrectAPIKeyError(error: APICallError): boolean {
@@ -223,8 +251,13 @@ export function isInvalidAIModelError(error: APICallError): boolean {
   if (
     message.includes("testing period") ||
     message.includes("is deprecated") ||
-    message.includes("no endpoints found for")
+    message.includes("no endpoints found for") ||
+    message.includes("is not a valid model id")
   ) {
+    return true;
+  }
+  // Google: retired model, e.g. "This model models/xyz is no longer available"
+  if (/\bmodel\b.*\bis no longer available\b/.test(message)) {
     return true;
   }
   // Generic model-not-found patterns
@@ -250,7 +283,29 @@ export function isAnthropicInsufficientBalanceError(
 }
 
 export function isInsufficientCreditsError(error: APICallError): boolean {
-  return error.statusCode === 402;
+  // OpenAI reports an exhausted balance as a 429 with this error type.
+  return (
+    error.statusCode === 402 ||
+    getProviderErrorField(error, "type") === "insufficient_quota"
+  );
+}
+
+// Gemini returns the same 429 RESOURCE_EXHAUSTED for a hit spending cap as for
+// a rate limit, so only the message tells them apart.
+export function isGeminiSpendingCapError(error: APICallError): boolean {
+  return (
+    error.statusCode === 429 &&
+    getProviderErrorField(error, "status") === "RESOURCE_EXHAUSTED" &&
+    error.message.includes("spending cap")
+  );
+}
+
+// Retries wrap the provider's error, which carries the status and body.
+export function getAIApiCallError(error: unknown): APICallError | null {
+  if (APICallError.isInstance(error)) return error;
+  if (RetryError.isInstance(error) && APICallError.isInstance(error.lastError))
+    return error.lastError;
+  return null;
 }
 
 const HANDLED_USER_KEY_ERROR = "__handledUserKeyError";
@@ -266,7 +321,17 @@ export function isHandledUserKeyError(error: unknown): boolean {
 
 // Handling AI quota/retry errors. This can be related to the user's own API quota or the system's quota.
 export function isAiQuotaExceededError(error: RetryError): boolean {
-  const message = error.message.toLowerCase();
+  if (
+    APICallError.isInstance(error.lastError) &&
+    isInsufficientCreditsError(error.lastError)
+  ) {
+    return true;
+  }
+
+  const message = [error.message, getErrorMessage(error.lastError)]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
   const quotaErrorMessages = [
     "exceeded your current quota",
     "quota exceeded",
@@ -279,6 +344,8 @@ export function isAiQuotaExceededError(error: RetryError): boolean {
 }
 
 export function isOutlookThrottlingError(error: unknown): boolean {
+  // Our own 429s (e.g. a Gmail rate limit) already carry the right message.
+  if (error instanceof SafeError) return false;
   const err = error as Record<string, unknown>;
   const code = err?.code as string | undefined;
   const statusCode = err?.statusCode as number | undefined;
@@ -319,11 +386,47 @@ export function isOutlookItemNotFoundError(error: unknown): boolean {
   );
 }
 
+// The mailbox is unlicensed, soft-deleted, or on-premise, so the account
+// can't be used until the user fixes it in Microsoft 365 and reconnects.
+export function isOutlookMailboxUnavailableError(error: unknown): boolean {
+  return (
+    getErrorMessage(error)?.includes(
+      "The mailbox is either inactive, soft-deleted",
+    ) ?? false
+  );
+}
+
+// Usually a mailbox over its storage quota. The account still works once the
+// user frees up space, so this shouldn't disconnect it.
+export function isOutlookMailboxFullError(error: unknown): boolean {
+  return (
+    getErrorMessage(error)?.includes("failed with a permanent mailbox error") ??
+    false
+  );
+}
+
+// Graph 5xx responses reach us only after the retry wrapper gives up, often
+// with no error payload (the SDK leaves the message empty). They are outages
+// on Microsoft's side, so there is nothing for us to fix. Matched on the
+// GraphError shape because this module is also bundled for the client.
+function isOutlookServerError(error: unknown): boolean {
+  const err = error as Record<string, unknown> | null;
+  return (
+    typeof err?.statusCode === "number" &&
+    err.statusCode >= 500 &&
+    "requestId" in err &&
+    "body" in err
+  );
+}
+
 export function isKnownOutlookError(error: unknown): boolean {
   return (
     isOutlookThrottlingError(error) ||
     isOutlookAccessDeniedError(error) ||
-    isOutlookItemNotFoundError(error)
+    isOutlookItemNotFoundError(error) ||
+    isOutlookMailboxUnavailableError(error) ||
+    isOutlookMailboxFullError(error) ||
+    isOutlookServerError(error)
   );
 }
 
@@ -340,11 +443,17 @@ export function isContentFilterRefusal(error: unknown): boolean {
 
 // we don't want to capture these errors in Sentry
 export function isKnownApiError(error: unknown): boolean {
+  // A spent budget on our key needs someone to raise it, unlike the rate
+  // limits other 429s are. On a user's key it's marked handled instead.
+  const apiError = getAIApiCallError(error);
+  if (apiError && isGeminiSpendingCapError(apiError)) return false;
+
   return (
     isProviderRateLimitModeError(error) ||
     isGmailInsufficientPermissionsError(error) ||
     isGmailRateLimitExceededError(error) ||
     isGmailQuotaExceededError(error) ||
+    isGmailServiceUnavailableError(error) ||
     isKnownOutlookError(error) ||
     isContentFilterRefusal(error) ||
     (APICallError.isInstance(error) &&
@@ -364,7 +473,6 @@ export function checkCommonErrors(
 ): ApiErrorType | null {
   if (isProviderRateLimitModeError(error)) {
     const apiErrorType = getProviderRateLimitApiErrorType(error.provider);
-    const providerLabel = getProviderRateLimitMessageLabel(error.provider);
     logger.warn("Provider rate-limit mode active for url", {
       url,
       provider: error.provider,
@@ -372,7 +480,7 @@ export function checkCommonErrors(
     });
     return {
       type: apiErrorType,
-      message: RATE_LIMIT_MESSAGE_TEMPLATE.replace("{provider}", providerLabel),
+      message: getEmailProviderRateLimitMessage(error.provider),
       code: 429,
     };
   }
@@ -387,11 +495,20 @@ export function checkCommonErrors(
     };
   }
 
+  if (isGmailServiceUnavailableError(error)) {
+    logger.warn("Gmail not enabled for account for url", { url });
+    return {
+      type: "Gmail Service Unavailable",
+      message: GMAIL_SERVICE_UNAVAILABLE_MESSAGE,
+      code: 403,
+    };
+  }
+
   if (isGmailRateLimitExceededError(error)) {
     logger.warn("Gmail rate limit exceeded for url", { url });
     return {
       type: getProviderRateLimitApiErrorType("google"),
-      message: RATE_LIMIT_MESSAGE_TEMPLATE.replace("{provider}", "Gmail"),
+      message: getEmailProviderRateLimitMessage("google"),
       code: 429,
     };
   }
@@ -409,8 +526,7 @@ export function checkCommonErrors(
     logger.warn("Outlook throttling error for url", { url });
     return {
       type: getProviderRateLimitApiErrorType("microsoft"),
-      message:
-        "Microsoft is temporarily limiting requests. Please try again shortly.",
+      message: getEmailProviderRateLimitMessage("microsoft"),
       code: 429,
     };
   }
@@ -431,6 +547,19 @@ export function checkCommonErrors(
       type: "Outlook Item Not Found",
       message: "The requested email was not found. It may have been deleted.",
       code: 404,
+    };
+  }
+
+  if (isOutlookServerError(error)) {
+    logger.warn("Outlook service unavailable for url", {
+      url,
+      statusCode: (error as { statusCode: number }).statusCode,
+    });
+    return {
+      type: "Outlook Service Unavailable",
+      message:
+        "Microsoft is temporarily unavailable. Please try again shortly.",
+      code: 503,
     };
   }
 
@@ -604,4 +733,21 @@ function isKnownAIErrorMessage(message: string): boolean {
     "model not found",
   ];
   return patterns.some((p) => message.includes(p));
+}
+
+function getProviderErrorField(
+  error: APICallError,
+  field: "type" | "status",
+): string | undefined {
+  type ProviderErrorBody = { error?: Record<string, unknown> } | undefined;
+  const fromData = (error.data as ProviderErrorBody)?.error?.[field];
+  if (typeof fromData === "string") return fromData;
+  if (!error.responseBody) return;
+  try {
+    const body = JSON.parse(error.responseBody) as ProviderErrorBody;
+    const fromBody = body?.error?.[field];
+    return typeof fromBody === "string" ? fromBody : undefined;
+  } catch {
+    return;
+  }
 }

@@ -26,15 +26,16 @@
     "dev": "bun run src/main.ts",
     "prepublishOnly": "bun run build",
     "test": "vitest run",
+    "typecheck": "tsc --noEmit",
     "test:watch": "vitest"
   },
   "dependencies": {
-    "commander": "15.0.0"
+    "commander": "15.1.0"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
     "typescript": "6.0.3",
-    "vitest": "4.1.10"
+    "vitest": "5.1.0"
   },
   "engines": {
     "node": ">=22.12.0"

@@ -1,12 +1,13 @@
 import type Stripe from "stripe";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Logger } from "@/utils/logger";
+import { createTestLogger } from "@/__tests__/helpers";
 
 const { envMock, publishToQstashMock } = vi.hoisted(() => ({
   envMock: {
     NEXT_PUBLIC_BASE_URL: "https://example.com",
     CONVERSION_ANALYTICS_SERVER_URL: "/rill",
     CONVERSION_ANALYTICS_SERVER_SECRET: undefined as string | undefined,
+    NEXT_PUBLIC_STRIPE_BUSINESS_ANNUALLY_PRICE_ID: "price_starter_annual",
   },
   publishToQstashMock: vi.fn(),
 }));
@@ -28,15 +29,27 @@ import {
 } from "@/utils/analytics/server-conversion-events";
 
 describe("trackServerConversionEvent", () => {
-  const logger = {
-    error: vi.fn(),
-  } as unknown as Logger;
+  const logger = createTestLogger();
+  vi.spyOn(logger, "error");
 
   beforeEach(() => {
     vi.clearAllMocks();
     envMock.CONVERSION_ANALYTICS_SERVER_URL = "/rill";
     envMock.CONVERSION_ANALYTICS_SERVER_SECRET = undefined;
     publishToQstashMock.mockResolvedValue(undefined);
+  });
+
+  it("propagates queue errors when the caller must retry delivery", async () => {
+    publishToQstashMock.mockRejectedValue(new Error("queue unavailable"));
+    await expect(
+      trackServerConversionEvent({
+        name: "subscription_created",
+        id: "in_test:trial_converted",
+        timestamp: new Date(),
+        logger,
+        throwOnError: true,
+      }),
+    ).rejects.toThrow("queue unavailable");
   });
 
   it("skips tracking when no server conversion endpoint is configured", async () => {
@@ -256,6 +269,30 @@ describe("getStripeSubscriptionConversionProperties", () => {
         currency: "USD",
       },
     });
+  });
+
+  it("values graduated per-person prices at their list price", () => {
+    // Graduated prices have no unit_amount: $240/yr for the first 2 accounts,
+    // then $120/yr for each further one.
+    const subscription = {
+      metadata: {},
+      items: {
+        data: [
+          {
+            quantity: 3,
+            price: {
+              id: "price_starter_annual",
+              unit_amount: null,
+              currency: "usd",
+            },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription;
+
+    expect(
+      getStripeSubscriptionConversionProperties(subscription).properties.amount,
+    ).toBe(36_000);
   });
 
   it("extracts conversion click metadata from stored UTMs", () => {

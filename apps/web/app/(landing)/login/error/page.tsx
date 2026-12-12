@@ -9,7 +9,7 @@ import {
   getRequiresReconsentDescription,
 } from "@/app/(landing)/login/messages";
 import { Button } from "@/components/ui/button";
-import { BasicLayout } from "@/components/layouts/BasicLayout";
+import { ClientBasicLayout } from "@/components/layouts/ClientBasicLayout";
 import { ErrorPage } from "@/components/ErrorPage";
 import { useUser } from "@/hooks/useUser";
 import { LoadingContent } from "@/components/LoadingContent";
@@ -37,6 +37,11 @@ const errorMessages: Record<string, { title: string; description: string }> = {
   email_already_linked: {
     title: "Email Already Linked",
     description: getEmailAlreadyLinkedDescription(),
+  },
+  account_not_linked: {
+    title: "Sign-in Method Doesn't Match",
+    description:
+      "An account already exists for this email, but it was created with a different sign-in method or a different provider account. Sign in the way you originally signed up, or contact support so we can reconnect the two.",
   },
   org_invite_invalid_code: {
     title: "Organization Invite Sign-in Failed",
@@ -121,7 +126,7 @@ function LoginErrorContent() {
 
 export default function LogInErrorPage() {
   return (
-    <BasicLayout>
+    <ClientBasicLayout>
       <Suspense fallback={<Loading />}>
         <LoginErrorContent />
       </Suspense>
@@ -129,7 +134,7 @@ export default function LogInErrorPage() {
       <Suspense>
         <CrispChatLoggedOutVisible />
       </Suspense>
-    </BasicLayout>
+    </ClientBasicLayout>
   );
 }
 

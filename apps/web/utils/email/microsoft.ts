@@ -1,15 +1,30 @@
+import chunk from "lodash/chunk";
+import type { ProviderMailboxSearch } from "@/utils/email/types";
+import type { LocalMailSyncRequest } from "@/utils/actions/local-mail-sync.validation";
+import type { LocalMailSyncResponse } from "@/utils/email/local-mail-sync-types";
+import {
+  getOutlookMailFoldersPage,
+  getOutlookMailFolderChangesPage,
+  getOutlookMailBackfillPage,
+  getOutlookLocalMailMessage,
+  resolveOutlookLocalMailFolderIds,
+} from "@/utils/outlook/local-mail-sync";
+import { matchesSenderFilter } from "@/utils/split-inbox/sender-filter";
+import { DraftNotFoundError, isOutlookItemNotFoundError } from "@/utils/error";
 import type { Message } from "@microsoft/microsoft-graph-types";
 import type { OutlookClient } from "@/utils/outlook/client";
 import type { ParsedMessage } from "@/utils/types";
 import type { Attachment as MailAttachment } from "nodemailer/lib/mailer";
+import { toMailerAttachments } from "@/utils/types/mail";
 import {
   getMessage,
-  getMessages,
+  getRawMessage,
   queryBatchMessages,
   queryMessagesWithAttachments,
   getCategoryMap,
   getFolderIds,
   convertMessage,
+  MESSAGE_LIST_SELECT_FIELDS,
   MESSAGE_SELECT_FIELDS,
   sanitizeKqlValue,
 } from "@/utils/outlook/message";
@@ -21,8 +36,13 @@ import {
   getLabelById,
   OUTLOOK_COLOR_MAP,
 } from "@/utils/outlook/label";
-import type { InboxZeroLabel } from "@/utils/label";
+import type { InboxZeroLabel, LabelColorName } from "@/utils/label";
 import type { ThreadsQuery } from "@/utils/threads/validation";
+import {
+  compileOutlookThreadSearch,
+  isEmptyOutlookSearch,
+  type CompiledOutlookSearch,
+} from "@/utils/outlook/thread-search-query";
 import { getLatestNonDraftMessage } from "@/utils/email/latest-message";
 import { getMessageTimestamp } from "@/utils/email/message-timestamp";
 import {
@@ -34,23 +54,32 @@ import {
 } from "@/utils/outlook/mail";
 import {
   archiveThread,
-  labelMessage,
   markReadThread,
   markStarredMessage,
   removeThreadLabel,
   unarchiveThread,
   untrashThread,
+  updateMessageCategories,
 } from "@/utils/outlook/label";
 import { trashThread } from "@/utils/outlook/trash";
-import { markSpam } from "@/utils/outlook/spam";
+import { listThreadMessages } from "@/utils/outlook/thread-helpers";
+import { markNotSpam, markSpam } from "@/utils/outlook/spam";
 import { handlePreviousDraftDeletion } from "@/utils/ai/choose-rule/draft-management";
 import { type Logger, createScopedLogger } from "@/utils/logger";
 import {
   getThreadMessages,
   getThreadsFromSenderWithSubject,
 } from "@/utils/outlook/thread";
-import { getOutlookAttachment } from "@/utils/outlook/attachment";
-import { getDraft, deleteDraft, sendDraft } from "@/utils/outlook/draft";
+import {
+  getOutlookAttachment,
+  getOutlookAttachmentStream,
+} from "@/utils/outlook/attachment";
+import {
+  getDraft,
+  getDraftReference,
+  deleteDraft,
+  sendDraft,
+} from "@/utils/outlook/draft";
 import {
   getFiltersList,
   createFilter,
@@ -65,12 +94,37 @@ import type {
   EmailLabel,
   EmailFilter,
   EmailSignature,
+  EmailFolderCount,
   SentMessagePage,
   BulkArchiveThread,
   BulkArchiveResult,
+  EmailLabelColor,
+  EmailLabelUpdate,
+  GetThreadOptions,
+  SendEmailOptions,
+  DraftAttachmentUploadStart,
 } from "@/utils/email/types";
+import type { SendAsAddress } from "@/utils/email/send-as";
+import type { DraftAttachmentMetadata } from "@/utils/actions/draft-attachments.validation";
+import { assertDraftAttachmentLimits } from "@/utils/email/draft-attachment-upload";
+import {
+  addOutlookDraftAttachment,
+  createOutlookDraftAttachmentUploadSession,
+  listOutlookDraftAttachments,
+  removeOutlookDraftAttachment,
+} from "@/utils/outlook/draft-attachments";
+import type { SendEmailBody } from "@/utils/types/mail";
+import {
+  getDefaultOutlookCategoryColor,
+  getOutlookCategoryPreset,
+} from "@/utils/outlook/category-colors";
 import { unwatchOutlook, watchOutlook } from "@/utils/outlook/watch";
-import { escapeODataString } from "@/utils/outlook/odata-escape";
+import {
+  encodeODataFilter,
+  escapeODataString,
+} from "@/utils/outlook/odata-escape";
+import { OutlookLabel } from "@/utils/outlook/constants";
+import { resolveOutlookCategoryName } from "@/utils/outlook/search-scope";
 import {
   extractEmailAddress,
   getSearchTermForSender,
@@ -79,22 +133,36 @@ import {
 import {
   getOrCreateOutlookFolderIdByName,
   getOutlookFolderTree,
+  getOutlookChildFolders,
+  flattenOutlookFolders,
+  addOutlookSystemFolderTypes,
+  deleteOutlookFolder,
+  renameOutlookFolder,
 } from "@/utils/outlook/folders";
 import { extractSignatureFromHtml } from "@/utils/email/signature-extraction";
 import {
+  getThreadParticipantMessagesInBatches,
   moveMessagesForSenders,
   moveThreadsInBatches,
 } from "@/utils/outlook/batch";
 import {
   extractErrorInfo,
   isRetryableError,
-  withOutlookRetry,
+  withMicrosoftGraphRetry,
+  withMicrosoftGraphWriteRetry,
 } from "@/utils/outlook/retry";
+import { isMicrosoftEmulationEnabled } from "@/utils/outlook/oauth";
 import { shouldSkipAutoDraft } from "@/utils/auto-draft";
 import { getOutlookMailboxSyncPage } from "@/utils/outlook/mailbox-sync";
+import { requireSentMessageId } from "@/utils/email/sent-message-id";
+import { searchContacts } from "@/utils/outlook/contact";
+import { mapWithConcurrency } from "@/utils/async";
+
+const REPLY_SEARCH_MAX_PAGES = 3;
 
 export class OutlookProvider implements EmailProvider {
   readonly name = "microsoft";
+  readonly localMailSyncStrategy = "folder-delta";
   private readonly client: OutlookClient;
   private readonly logger: Logger;
 
@@ -107,6 +175,49 @@ export class OutlookProvider implements EmailProvider {
 
   toJSON() {
     return { name: this.name, type: "OutlookProvider" };
+  }
+
+  async countMessages({
+    folderId,
+    labelId,
+  }: {
+    folderId?: string;
+    labelId?: string;
+  }): Promise<number> {
+    const categoryName = await resolveOutlookCategoryName({
+      emailProvider: this,
+      categoryName: labelId,
+    });
+    const response = await withMicrosoftGraphRetry(() => {
+      let request = this.client
+        .getClient()
+        .api(
+          folderId
+            ? `/me/mailFolders/${encodeURIComponent(folderId)}/messages`
+            : "/me/messages",
+        )
+        .count(true)
+        .select("id")
+        .top(1);
+      if (categoryName) {
+        request = request.filter(
+          encodeODataFilter(
+            `categories/any(c:c eq '${escapeODataString(categoryName)}')`,
+          ),
+        );
+      }
+      return request.get();
+    }, this.logger);
+
+    const count = response["@odata.count"];
+    if (
+      typeof count !== "number" ||
+      !Number.isSafeInteger(count) ||
+      count < 0
+    ) {
+      throw new Error("Outlook did not return an exact message count");
+    }
+    return count;
   }
 
   async getThreads(folderId?: string): Promise<EmailThread[]> {
@@ -128,14 +239,22 @@ export class OutlookProvider implements EmailProvider {
     }));
   }
 
-  async getThread(threadId: string): Promise<EmailThread> {
+  async getThread(
+    threadId: string,
+    options?: GetThreadOptions,
+  ): Promise<EmailThread> {
     try {
-      const messages = await this.getThreadMessages(threadId);
+      const messages = await getThreadMessages(
+        threadId,
+        this.client,
+        this.logger,
+        options,
+      );
 
       return {
         id: threadId,
         messages,
-        snippet: messages[0]?.snippet || "",
+        snippet: messages.at(-1)?.snippet || "",
       };
     } catch (error) {
       const context = {
@@ -200,8 +319,15 @@ export class OutlookProvider implements EmailProvider {
     return { category, usedFallback };
   }
 
-  async getMessage(messageId: string): Promise<ParsedMessage> {
-    return getMessage(messageId, this.client, this.logger);
+  async getMessage(
+    messageId: string,
+    options?: { includeCalendarContent?: boolean },
+  ): Promise<ParsedMessage> {
+    return getMessage(messageId, this.client, this.logger, options);
+  }
+
+  async getMessageSource(messageId: string): Promise<Buffer> {
+    return getRawMessage(messageId, this.client, this.logger);
   }
 
   async getMessageByRfc822MessageId(
@@ -214,7 +340,9 @@ export class OutlookProvider implements EmailProvider {
       .getClient()
       .api("/me/messages")
       .filter(
-        `internetMessageId eq '${escapeODataString(messageIdWithBrackets)}'`,
+        encodeODataFilter(
+          `internetMessageId eq '${escapeODataString(messageIdWithBrackets)}'`,
+        ),
       )
       .top(1)
       .get();
@@ -274,11 +402,11 @@ export class OutlookProvider implements EmailProvider {
       includeDrafts: false,
     });
 
-    const response: { value: Message[] } = await withOutlookRetry(
+    const response: { value: Message[] } = await withMicrosoftGraphRetry(
       () =>
         this.client
           .getClient()
-          .api("/me/mailFolders('sentitems')/messages")
+          .api("/me/mailFolders/sentitems/messages")
           .select(MESSAGE_SELECT_FIELDS)
           .top(maxResults)
           .orderby("sentDateTime desc")
@@ -296,11 +424,11 @@ export class OutlookProvider implements EmailProvider {
       includeDrafts: false,
     });
 
-    const response: { value: Message[] } = await withOutlookRetry(
+    const response: { value: Message[] } = await withMicrosoftGraphRetry(
       () =>
         this.client
           .getClient()
-          .api("/me/mailFolders('inbox')/messages")
+          .api("/me/mailFolders/inbox/messages")
           .select(MESSAGE_SELECT_FIELDS)
           .top(maxResults)
           .orderby("receivedDateTime desc")
@@ -334,13 +462,13 @@ export class OutlookProvider implements EmailProvider {
 
       let request = this.client
         .getClient()
-        .api("/me/mailFolders('sentitems')/messages")
+        .api("/me/mailFolders/sentitems/messages")
         .select("id,conversationId")
         .top(maxResults)
         .orderby("sentDateTime desc");
 
       if (filters.length) {
-        request = request.filter(filters.join(" and "));
+        request = request.filter(encodeODataFilter(filters.join(" and ")));
       }
 
       return request;
@@ -349,7 +477,7 @@ export class OutlookProvider implements EmailProvider {
     const response: {
       value?: { id?: string; conversationId?: string }[];
       "@odata.nextLink"?: string;
-    } = await withOutlookRetry(() => buildRequest().get(), this.logger);
+    } = await withMicrosoftGraphRetry(() => buildRequest().get(), this.logger);
 
     return {
       messages: (response.value || []).flatMap((m) =>
@@ -394,13 +522,13 @@ export class OutlookProvider implements EmailProvider {
 
     // Get messages from Microsoft Graph API (well-known Sent Items folder)
     let request = client
-      .api("/me/mailFolders('sentitems')/messages")
+      .api("/me/mailFolders/sentitems/messages")
       .select(MESSAGE_SELECT_FIELDS)
       .top(maxResults)
       .orderby("sentDateTime desc");
 
     if (filter) {
-      request = request.filter(filter);
+      request = request.filter(encodeODataFilter(filter));
     }
 
     const response = await request.get();
@@ -451,10 +579,14 @@ export class OutlookProvider implements EmailProvider {
     });
   }
 
-  async unarchiveThread(threadId: string): Promise<void> {
+  async unarchiveThread(
+    threadId: string,
+    options?: { archiveFolderId: string },
+  ): Promise<void> {
     await unarchiveThread({
       client: this.client,
       threadId,
+      archiveFolderId: options?.archiveFolderId,
       logger: this.logger,
     });
   }
@@ -525,28 +657,18 @@ export class OutlookProvider implements EmailProvider {
       usedFallback = true;
     }
 
-    // Get current message categories to avoid replacing them
-    const message = await withOutlookRetry(
-      () =>
-        this.client
-          .getClient()
-          .api(`/me/messages/${messageId}`)
-          .select("categories")
-          .get(),
-      this.logger,
-    );
+    const categoryName = category.name;
+    const applied = await updateMessageCategories({
+      client: this.client,
+      messageId,
+      update: (categories) =>
+        categories.includes(categoryName)
+          ? categories
+          : [...categories, categoryName],
+      logger: this.logger,
+    });
 
-    const currentCategories = message.categories || [];
-
-    // Add the new category if it's not already present
-    if (!currentCategories.includes(category.name)) {
-      const updatedCategories = [...currentCategories, category.name];
-      await labelMessage({
-        client: this.client,
-        messageId,
-        categories: updatedCategories,
-        logger: this.logger,
-      });
+    if (applied) {
       this.logger.info("Label applied", { labelId: category.id });
     } else {
       this.logger.info("Label already present, skipped", {
@@ -568,12 +690,38 @@ export class OutlookProvider implements EmailProvider {
     });
   }
 
-  async getDraft(draftId: string): Promise<ParsedMessage | null> {
-    return getDraft({ client: this.client, draftId, logger: this.logger });
+  async getDraft(
+    draftId: string,
+    options?: { includeAttachments?: boolean },
+  ): Promise<ParsedMessage | null> {
+    return getDraft({
+      client: this.client,
+      draftId,
+      logger: this.logger,
+      includeAttachments: options?.includeAttachments,
+    });
   }
 
-  async deleteDraft(draftId: string): Promise<void> {
-    await deleteDraft({ client: this.client, draftId, logger: this.logger });
+  async getDraftReferenceForMessage(messageId: string) {
+    return getDraftReference({
+      client: this.client,
+      messageId,
+      logger: this.logger,
+    });
+  }
+
+  async deleteDraft(draftId: string, version?: string): Promise<boolean> {
+    const draftReference = version
+      ? { id: draftId, version }
+      : await this.getDraftReferenceForMessage(draftId);
+    if (!draftReference) return false;
+
+    return deleteDraft({
+      client: this.client,
+      draftId: draftReference.id,
+      version: draftReference.version,
+      logger: this.logger,
+    });
   }
 
   async sendDraft(
@@ -584,28 +732,46 @@ export class OutlookProvider implements EmailProvider {
 
   async createDraft(params: {
     to: string;
+    cc?: string;
+    bcc?: string;
     subject: string;
     messageHtml: string;
     replyToMessageId?: string;
+    forwardedMessageId?: string;
   }): Promise<{ id: string }> {
     this.logger.info("Creating draft", {
       replyToMessageId: params.replyToMessageId,
+      forwardedMessageId: params.forwardedMessageId,
     });
-    const toRecipients = toGraphRecipients(params.to, this.logger);
+    // Left out when empty so creating never clears what the source message set.
+    const recipients = {
+      ...(params.to.trim()
+        ? { toRecipients: toGraphRecipients(params.to, this.logger) }
+        : {}),
+      ...(params.cc?.trim()
+        ? { ccRecipients: toGraphRecipients(params.cc, this.logger) }
+        : {}),
+      ...(params.bcc?.trim()
+        ? { bccRecipients: toGraphRecipients(params.bcc, this.logger) }
+        : {}),
+    };
 
-    // For threading, use createReply on the replyToMessageId
-    if (params.replyToMessageId) {
-      const draft = await withOutlookRetry(
-        () =>
-          this.client
-            .getClient()
-            .api(`/me/messages/${params.replyToMessageId}/createReply`)
-            .post({}),
+    // Replies thread through createReply. A forward is drafted from the
+    // forwarded message so it keeps its conversation and files.
+    let sourceAction: string | undefined;
+    if (params.replyToMessageId)
+      sourceAction = `/me/messages/${encodeURIComponent(params.replyToMessageId)}/createReply`;
+    else if (params.forwardedMessageId)
+      sourceAction = `/me/messages/${encodeURIComponent(params.forwardedMessageId)}/createForward`;
+    if (sourceAction) {
+      const action = sourceAction;
+      const draft = await withMicrosoftGraphWriteRetry(
+        () => this.client.getClient().api(action).post({}),
         this.logger,
       );
 
       // Update the draft with our content
-      await withOutlookRetry(
+      await withMicrosoftGraphWriteRetry(
         () =>
           this.client
             .getClient()
@@ -613,7 +779,7 @@ export class OutlookProvider implements EmailProvider {
             .patch({
               body: { contentType: "html", content: params.messageHtml },
               subject: params.subject,
-              toRecipients,
+              ...recipients,
             }),
         this.logger,
       );
@@ -623,7 +789,7 @@ export class OutlookProvider implements EmailProvider {
     }
 
     // Otherwise create standalone draft
-    const draft = await withOutlookRetry(
+    const draft = await withMicrosoftGraphWriteRetry(
       () =>
         this.client
           .getClient()
@@ -631,7 +797,7 @@ export class OutlookProvider implements EmailProvider {
           .post({
             subject: params.subject,
             body: { contentType: "html", content: params.messageHtml },
-            toRecipients,
+            ...recipients,
           }),
       this.logger,
     );
@@ -645,24 +811,108 @@ export class OutlookProvider implements EmailProvider {
     params: {
       messageHtml?: string;
       subject?: string;
+      to?: string;
+      cc?: string;
+      bcc?: string;
     },
   ): Promise<void> {
     this.logger.info("Updating draft", { draftId });
 
-    const body: Record<string, unknown> = {};
-    if (params.messageHtml) {
+    const draft = await this.getDraftReferenceForMessage(draftId);
+    if (!draft)
+      throw new DraftNotFoundError("Could not find this draft to update.");
+
+    const body: Partial<Message> = {};
+    if (params.messageHtml !== undefined) {
       body.body = { contentType: "html", content: params.messageHtml };
     }
-    if (params.subject) {
+    if (params.subject !== undefined) {
       body.subject = params.subject;
     }
 
-    await withOutlookRetry(
-      () => this.client.getClient().api(`/me/messages/${draftId}`).patch(body),
+    if (params.to !== undefined)
+      body.toRecipients = toGraphRecipients(params.to, this.logger);
+    if (params.cc !== undefined)
+      body.ccRecipients = toGraphRecipients(params.cc, this.logger);
+    if (params.bcc !== undefined)
+      body.bccRecipients = toGraphRecipients(params.bcc, this.logger);
+
+    await withMicrosoftGraphWriteRetry(
+      () =>
+        this.client
+          .getClient()
+          .api(`/me/messages/${draftId}`)
+          .header("If-Match", draft.version)
+          .patch(body),
       this.logger,
     );
 
     this.logger.info("Draft updated", { draftId });
+  }
+
+  async getDraftAttachments(draftId: string) {
+    const attachments = await listOutlookDraftAttachments({
+      client: this.client,
+      draftId,
+      logger: this.logger,
+    });
+    return attachments ? { messageId: draftId, attachments } : null;
+  }
+
+  async addDraftAttachment(
+    draftId: string,
+    attachment: DraftAttachmentMetadata & { content: Buffer },
+  ) {
+    const { attachments } = await this.getEditableDraftAttachments(draftId);
+    assertDraftAttachmentLimits(attachments, attachment.size);
+    const attachmentId = await addOutlookDraftAttachment({
+      client: this.client,
+      draftId,
+      attachment,
+      logger: this.logger,
+    });
+    return { ...(await this.listDraftAttachments(draftId)), attachmentId };
+  }
+
+  async removeDraftAttachment(draftId: string, attachmentId: string) {
+    await this.getEditableDraftAttachments(draftId);
+    await removeOutlookDraftAttachment({
+      client: this.client,
+      draftId,
+      attachmentId,
+      logger: this.logger,
+    });
+    return this.listDraftAttachments(draftId);
+  }
+
+  async startDraftAttachmentUpload(
+    draftId: string,
+    attachment: DraftAttachmentMetadata,
+  ): Promise<DraftAttachmentUploadStart> {
+    const { attachments } = await this.getEditableDraftAttachments(draftId);
+    assertDraftAttachmentLimits(attachments, attachment.size);
+    const uploadUrl = await createOutlookDraftAttachmentUploadSession({
+      client: this.client,
+      draftId,
+      attachment,
+      logger: this.logger,
+    });
+    return { type: "provider-url", uploadUrl };
+  }
+
+  // Graph also changes attachments on sent and received mail, so changes
+  // first confirm the message is a draft.
+  private async getEditableDraftAttachments(draftId: string) {
+    if (!(await this.getDraftReferenceForMessage(draftId)))
+      throw new DraftNotFoundError("Could not find this draft in Outlook.");
+    return this.listDraftAttachments(draftId);
+  }
+
+  private async listDraftAttachments(draftId: string) {
+    const result = await this.getDraftAttachments(draftId);
+    if (!result)
+      throw new DraftNotFoundError("Could not find this draft in Outlook.");
+    return result;
   }
 
   async draftEmail(
@@ -724,10 +974,19 @@ export class OutlookProvider implements EmailProvider {
     options?: {
       replyTo?: string;
       from?: string;
+      cc?: string;
+      bcc?: string;
       attachments?: MailAttachment[];
     },
-  ): Promise<void> {
-    await replyToEmail(this.client, email, content, this.logger, options);
+  ): Promise<{ messageId: string }> {
+    const result = await replyToEmail(
+      this.client,
+      email,
+      content,
+      this.logger,
+      options,
+    );
+    return { messageId: requireSentMessageId(result.id) };
   }
 
   async sendEmail(args: {
@@ -737,31 +996,21 @@ export class OutlookProvider implements EmailProvider {
     subject: string;
     messageText: string;
     attachments?: MailAttachment[];
-  }): Promise<void> {
-    await sendEmailWithPlainText(this.client, args, this.logger);
+  }): Promise<{ messageId: string }> {
+    const result = await sendEmailWithPlainText(this.client, args, this.logger);
+    return { messageId: requireSentMessageId(result.id) };
   }
 
-  async sendEmailWithHtml(body: {
-    replyToEmail?: {
-      threadId: string;
-      headerMessageId: string;
-      references?: string;
-      messageId?: string;
-    };
-    to: string;
-    from?: string;
-    cc?: string;
-    bcc?: string;
-    replyTo?: string;
-    subject: string;
-    messageHtml: string;
-    attachments?: Array<{
-      filename: string;
-      content: string;
-      contentType: string;
-    }>;
-  }) {
-    const result = await sendEmailWithHtml(this.client, body, this.logger);
+  async sendEmailWithHtml(body: SendEmailBody, options?: SendEmailOptions) {
+    const result = await sendEmailWithHtml(
+      this.client,
+      {
+        ...body,
+        attachments: toMailerAttachments(body.attachments),
+      },
+      this.logger,
+      options,
+    );
     return {
       messageId: result.id || "",
       threadId: result.conversationId || "",
@@ -777,16 +1026,21 @@ export class OutlookProvider implements EmailProvider {
       content?: string;
       from?: string;
     },
-  ): Promise<void> {
-    await forwardEmail(
+  ): Promise<{ messageId: string }> {
+    const result = await forwardEmail(
       this.client,
       { messageId: email.id, ...args },
       this.logger,
     );
+    return { messageId: requireSentMessageId(result.id) };
   }
 
   async markSpam(threadId: string): Promise<void> {
     await markSpam(this.client, threadId, this.logger);
+  }
+
+  async markNotSpam(threadId: string): Promise<void> {
+    await markNotSpam(this.client, threadId, this.logger);
   }
 
   async markRead(threadId: string): Promise<void> {
@@ -835,9 +1089,6 @@ export class OutlookProvider implements EmailProvider {
   }
 
   async getThreadMessagesInInbox(threadId: string): Promise<ParsedMessage[]> {
-    // Optimized: Direct API call filtering by inbox folder
-    const client = this.client.getClient();
-
     try {
       const folderIds = await getFolderIds(this.client, this.logger, {
         includeDrafts: false,
@@ -848,20 +1099,18 @@ export class OutlookProvider implements EmailProvider {
         throw new Error("Could not resolve inbox folder ID");
       }
 
-      const escapedThreadId = escapeODataString(threadId);
-
-      const response = await client
-        .api("/me/messages")
-        .filter(
-          `conversationId eq '${escapedThreadId}' and parentFolderId eq '${escapeODataString(inboxFolderId)}'`,
-        )
-        .select(MESSAGE_SELECT_FIELDS)
-        .get();
+      const threadMessages = await listThreadMessages({
+        client: this.client,
+        threadId,
+        select: "id",
+        folderId: inboxFolderId,
+        logger: this.logger,
+      });
 
       // Convert to ParsedMessage format using existing helper
       const messages: ParsedMessage[] = [];
 
-      for (const message of response.value) {
+      for (const message of threadMessages) {
         try {
           // Use the existing getMessage function to properly parse each message
           const parsedMessage = await getMessage(
@@ -892,12 +1141,6 @@ export class OutlookProvider implements EmailProvider {
       });
       throw error;
     }
-  }
-
-  async getPreviousConversationMessages(
-    messageIds: string[],
-  ): Promise<ParsedMessage[]> {
-    return this.getMessagesBatch(messageIds);
   }
 
   async removeThreadLabel(threadId: string, labelId: string): Promise<void> {
@@ -938,14 +1181,12 @@ export class OutlookProvider implements EmailProvider {
 
     const [allLabels, messages] = await Promise.all([
       this.getLabels(),
-      this.client
-        .getClient()
-        .api("/me/messages")
-        .filter(`conversationId eq '${escapeODataString(threadId)}'`)
-        .select("id,categories")
-        .get() as Promise<{
-        value: Array<{ id: string; categories?: string[] }>;
-      }>,
+      listThreadMessages<{ id: string; categories?: string[] }>({
+        client: this.client,
+        threadId,
+        select: "id,categories",
+        logger: this.logger,
+      }),
     ]);
 
     const labelIdsSet = new Set(labelIds);
@@ -955,18 +1196,16 @@ export class OutlookProvider implements EmailProvider {
 
     if (!removeCategoryNames.length) return;
 
-    for (const message of messages.value) {
-      const currentCategories = message.categories || [];
+    const messagesWithCategories = messages.filter((message) =>
+      message.categories?.some((cat) => removeCategoryNames.includes(cat)),
+    );
 
-      // Remove specified categories
-      const newCategories = currentCategories.filter(
-        (cat) => !removeCategoryNames.includes(cat),
-      );
-
-      await labelMessage({
+    for (const message of messagesWithCategories) {
+      await updateMessageCategories({
         client: this.client,
         messageId: message.id,
-        categories: newCategories,
+        update: (categories) =>
+          categories.filter((cat) => !removeCategoryNames.includes(cat)),
         logger: this.logger,
       });
     }
@@ -987,10 +1226,48 @@ export class OutlookProvider implements EmailProvider {
   }
 
   async deleteLabel(labelId: string): Promise<void> {
-    await this.client
-      .getClient()
-      .api(`/me/outlook/masterCategories/${labelId}`)
-      .delete();
+    try {
+      await withMicrosoftGraphRetry(
+        () =>
+          this.client
+            .getClient()
+            .api(`/me/outlook/masterCategories/${encodeURIComponent(labelId)}`)
+            .delete(),
+        this.logger,
+      );
+    } catch (error) {
+      if (extractErrorInfo(error).status !== 404) throw error;
+      this.logger.info("Category was already deleted", { labelId });
+    }
+    this.client.invalidateCategoryMapCache();
+  }
+
+  getDefaultLabelColor(colorName: LabelColorName): EmailLabelColor {
+    return {
+      backgroundColor:
+        OUTLOOK_COLOR_MAP[getDefaultOutlookCategoryColor(colorName)],
+      textColor: "#000000",
+    };
+  }
+
+  async updateLabel(labelId: string, update: EmailLabelUpdate): Promise<void> {
+    if (update.name)
+      throw new Error("Microsoft category names cannot be changed");
+    if (update.labelListVisibility || update.messageListVisibility)
+      throw new Error("Microsoft categories have no visibility settings");
+    if (!update.color) throw new Error("Microsoft category color is required");
+    const color = getOutlookCategoryPreset(update.color.backgroundColor);
+    if (!color) throw new Error("Unsupported Microsoft category color");
+
+    await withMicrosoftGraphWriteRetry(
+      () =>
+        this.client
+          .getClient()
+          .api(`/me/outlook/masterCategories/${encodeURIComponent(labelId)}`)
+          .patch({ color }),
+      this.logger,
+    );
+    this.client.invalidateCategoryMapCache();
   }
 
   async getOrCreateInboxZeroLabel(key: InboxZeroLabel): Promise<EmailLabel> {
@@ -1076,10 +1353,12 @@ export class OutlookProvider implements EmailProvider {
     query?: string;
     maxResults?: number;
     pageToken?: string;
+    folderId?: string;
     before?: Date;
     after?: Date;
     inboxOnly?: boolean;
     unreadOnly?: boolean;
+    includeDrafts?: boolean;
   }): Promise<{
     messages: ParsedMessage[];
     nextPageToken?: string;
@@ -1119,12 +1398,12 @@ export class OutlookProvider implements EmailProvider {
 
     const searchQuery = stripGmailPrefixes(options.query || "");
 
-    let inboxFolderId: string | undefined;
+    let folderId = options.folderId;
     if (options.inboxOnly) {
       const folderIds = await getFolderIds(this.client, this.logger, {
-        includeDrafts: false,
+        includeDrafts: Boolean(options.includeDrafts),
       });
-      inboxFolderId = folderIds.inbox;
+      folderId = folderIds.inbox;
     }
 
     // Build date filter for Outlook (no quotes for DateTimeOffset comparison)
@@ -1145,8 +1424,6 @@ export class OutlookProvider implements EmailProvider {
       searchQuery: searchQuery || undefined,
     });
 
-    // Don't pass folderId - let the API return all folders except Junk/Deleted (auto-excluded)
-    // Drafts are filtered out in convertMessages
     const response = await queryBatchMessages(
       this.client,
       {
@@ -1154,7 +1431,8 @@ export class OutlookProvider implements EmailProvider {
         dateFilters,
         maxResults: options.maxResults || 20,
         pageToken: options.pageToken,
-        folderId: inboxFolderId,
+        folderId,
+        includeDrafts: options.includeDrafts,
       },
       this.logger,
     );
@@ -1175,19 +1453,57 @@ export class OutlookProvider implements EmailProvider {
 
   async searchMessages(options: {
     query: string;
+    mailboxSearch?: ProviderMailboxSearch;
     maxResults?: number;
     pageToken?: string;
+    fromEmail?: string;
     readState?: "read" | "unread";
     labelName?: string;
+    folderId?: string;
+    labelIds?: string[];
+    includeSpamTrash?: boolean;
+    folder?: "spam" | "trash";
   }): Promise<{ messages: ParsedMessage[]; nextPageToken?: string }> {
+    const categoryName = await resolveOutlookCategoryName({
+      emailProvider: this,
+      categoryName: options.labelName,
+    });
+    const folderId =
+      options.folderId ??
+      (await outlookSpamTrashFolderId({
+        client: this.client,
+        logger: this.logger,
+        folder: options.folder ?? spamTrashFolderFromLabels(options.labelIds),
+      }));
+    const mailbox = options.mailboxSearch?.mailbox;
+    const wellKnownFolder = mailbox
+      ? {
+          inbox: "inbox",
+          sent: "sentitems",
+          drafts: "drafts",
+          spam: "junkemail",
+          trash: "deleteditems",
+          all: undefined,
+          archive: undefined,
+          starred: undefined,
+        }[mailbox]
+      : undefined;
+    const categoryNames = categoryName ? [categoryName] : [];
+
     const response = await queryBatchMessages(
       this.client,
       {
         searchQuery: options.query,
         maxResults: options.maxResults || 20,
         pageToken: options.pageToken,
+        fromEmail: options.fromEmail,
         readState: options.readState,
-        categoryNames: options.labelName ? [options.labelName] : [],
+        folderId: wellKnownFolder ?? folderId,
+        categoryNames,
+        mailboxSearch: options.mailboxSearch,
+        // An explicit folder scope returns what is in it, so the Drafts folder is searchable.
+        includeDrafts:
+          options.mailboxSearch !== undefined || !!options.folderId,
       },
       this.logger,
     );
@@ -1295,7 +1611,7 @@ export class OutlookProvider implements EmailProvider {
         threads.push({
           id: conversationId,
           messages,
-          snippet: messages[0]?.snippet || "",
+          snippet: messages.at(-1)?.snippet || "",
         });
       } catch (error) {
         this.logger.warn("Failed to fetch thread messages for conversationId", {
@@ -1336,7 +1652,7 @@ export class OutlookProvider implements EmailProvider {
     const response = await this.client
       .getClient()
       .api("/me/messages")
-      .filter(filter)
+      .filter(encodeODataFilter(filter))
       .select(MESSAGE_SELECT_FIELDS)
       .top(maxResults)
       .orderby("receivedDateTime DESC")
@@ -1360,7 +1676,7 @@ export class OutlookProvider implements EmailProvider {
         messages: messages.sort(
           (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
         ),
-        snippet: messages[0]?.snippet || "",
+        snippet: messages.at(-1)?.snippet || "",
       }),
     );
   }
@@ -1374,15 +1690,17 @@ export class OutlookProvider implements EmailProvider {
   async getLatestMessageInThread(
     threadId: string,
   ): Promise<ParsedMessage | null> {
-    const escapedThreadId = escapeODataString(threadId);
-    const response = await this.client
-      .getClient()
-      .api("/me/messages")
-      .filter(`conversationId eq '${escapedThreadId}'`)
-      .select(MESSAGE_SELECT_FIELDS)
-      .get();
+    // A whole conversation with bodies can be megabytes, and Graph sometimes
+    // ends such 200 responses mid-body. Pick the latest message from metadata,
+    // then fetch only that one in full.
+    const messages = await listThreadMessages<Message & { id: string }>({
+      client: this.client,
+      threadId,
+      select: MESSAGE_LIST_SELECT_FIELDS,
+      logger: this.logger,
+    });
 
-    const parsedMessages: ParsedMessage[] = (response.value || [])
+    const parsedMessages: ParsedMessage[] = messages
       .filter((message: Message) => !message.isDraft)
       .map((message: Message) => convertMessage(message));
     if (parsedMessages.length === 0) return null;
@@ -1393,7 +1711,7 @@ export class OutlookProvider implements EmailProvider {
     });
     if (!latestMessage) return null;
 
-    return latestMessage;
+    return this.getMessage(latestMessage.id);
   }
 
   async getDrafts(options?: { maxResults?: number }): Promise<ParsedMessage[]> {
@@ -1408,17 +1726,124 @@ export class OutlookProvider implements EmailProvider {
   }
 
   async getMessagesBatch(messageIds: string[]): Promise<ParsedMessage[]> {
-    // For Outlook, we need to fetch messages individually since there's no batch endpoint
-    const messagePromises = messageIds.map((messageId) =>
-      this.getMessage(messageId),
+    if (messageIds.length === 0) return [];
+
+    // Fill the folder and category caches once. Cold, each worker below would
+    // start its own lookups on top of its message request.
+    await Promise.all([
+      getFolderIds(this.client, this.logger, { includeDrafts: false }),
+      getCategoryMap(this.client, this.logger),
+    ]);
+
+    // Graph limits concurrent requests per mailbox to 4; a larger burst can
+    // fail with ErrorAccessDenied rather than a retryable 429.
+    // Like Gmail's batch, skip messages that no longer exist instead of
+    // failing the whole batch on one stale ID.
+    const messages = await mapWithConcurrency(
+      messageIds,
+      4,
+      async (messageId) => {
+        try {
+          return await this.getMessage(messageId);
+        } catch (error) {
+          if (!isOutlookItemNotFoundError(error)) throw error;
+          this.logger.warn("Skipping message missing from Outlook", {
+            messageId,
+          });
+          return null;
+        }
+      },
     );
-    return Promise.all(messagePromises);
+    return messages.filter((message) => message !== null);
+  }
+
+  async syncLocalMail(
+    request: LocalMailSyncRequest,
+    context: { emailAccountId: string },
+  ): Promise<LocalMailSyncResponse> {
+    if (!context.emailAccountId)
+      throw new Error("Local mail account context is required");
+    const base = {
+      emailAccountId: context.emailAccountId,
+      client: this.client,
+      logger: this.logger,
+    };
+    if (request.phase === "folders")
+      return {
+        status: "ok",
+        phase: request.phase,
+        result: await getOutlookMailFoldersPage({ ...base, ...request }),
+      };
+    if (
+      ![
+        "capabilities",
+        "folder-changes",
+        "folder-backfill",
+        "message-lookup",
+      ].includes(request.phase)
+    )
+      return { status: "unsupported", strategy: this.localMailSyncStrategy };
+    const folderIds = await resolveOutlookLocalMailFolderIds(base);
+    switch (request.phase) {
+      case "capabilities":
+        return {
+          status: "ok",
+          phase: request.phase,
+          result: {
+            strategy: this.localMailSyncStrategy,
+            excludedFolderIds: [
+              folderIds.drafts!,
+              folderIds.deleteditems!,
+              folderIds.junkemail!,
+            ],
+            maxHydrationMessages: 1,
+          },
+        };
+      case "folder-changes": {
+        const result = await getOutlookMailFolderChangesPage({
+          ...base,
+          ...request,
+          folderIds,
+          priority: request.stream === "backfill" ? "backfill" : "current",
+        });
+        return result.resetRequired
+          ? { status: "reset-required", phase: request.phase }
+          : { status: "ok", phase: request.phase, result };
+      }
+      case "folder-backfill": {
+        const result = await getOutlookMailBackfillPage({
+          ...base,
+          ...request,
+          folderIds,
+          after: new Date(request.after),
+          before: new Date(request.before),
+        });
+        return result.resetRequired
+          ? { status: "reset-required", phase: request.phase }
+          : { status: "ok", phase: request.phase, result };
+      }
+      case "message-lookup":
+        return {
+          status: "ok",
+          phase: request.phase,
+          result: await getOutlookLocalMailMessage({
+            ...base,
+            ...request,
+            folderIds,
+            priority: request.stream === "backfill" ? "backfill" : "current",
+          }),
+        };
+      default:
+        return { status: "unsupported", strategy: this.localMailSyncStrategy };
+    }
   }
 
   async getMailboxSyncPage(options: {
     after?: Date;
     cursor?: string;
+    folderId?: string;
     limit: number;
+    signal?: AbortSignal;
   }) {
     return getOutlookMailboxSyncPage({
       client: this.client,
@@ -1431,6 +1856,17 @@ export class OutlookProvider implements EmailProvider {
     return this.client.getAccessToken();
   }
 
+  async searchContacts(query: string) {
+    // The Microsoft emulator has no people/contacts Graph endpoints.
+    if (isMicrosoftEmulationEnabled()) return [];
+    return searchContacts(this.client, query, this.logger);
+  }
+
+  async getContactPhotos() {
+    // Graph serves contact photos as per-contact binaries, not URLs.
+    return {};
+  }
+
   async markReadThread(threadId: string, read: boolean): Promise<void> {
     await markReadThread({
       client: this.client,
@@ -1441,16 +1877,30 @@ export class OutlookProvider implements EmailProvider {
   }
   async checkIfReplySent(senderEmail: string): Promise<boolean> {
     try {
-      const query = `from:me to:${senderEmail}`;
-      const response = await getMessages(
-        this.client,
-        {
-          query,
-          maxResults: 1,
-        },
-        this.logger,
-      );
-      const sent = (response.messages?.length ?? 0) > 0;
+      // Graph has no Gmail-style "from:me to:" query, and recipient
+      // collections can't be filtered with $filter, so search Sent Items by
+      // participant and confirm the exact address on what comes back. The
+      // search is fuzzy, so lookalike addresses can fill the first page.
+      const participant = senderEmail.toLowerCase();
+      let sent = false;
+      let pageToken: string | undefined;
+      for (let page = 0; page < REPLY_SEARCH_MAX_PAGES && !sent; page++) {
+        const response = await queryBatchMessages(
+          this.client,
+          {
+            searchQuery: `participants:${sanitizeKqlValue(senderEmail)}`,
+            folderId: "sentitems",
+            maxResults: 10,
+            pageToken,
+          },
+          this.logger,
+        );
+        sent =
+          filterMessagesForParticipant(response.messages, participant).length >
+          0;
+        pageToken = response.nextPageToken;
+        if (!pageToken) break;
+      }
       this.logger.info("Checked for sent reply", { senderEmail, sent });
       return sent;
     } catch (error) {
@@ -1467,22 +1917,31 @@ export class OutlookProvider implements EmailProvider {
     threshold: number,
   ): Promise<number> {
     try {
-      const query = `from:${senderEmail}`;
       this.logger.info("Checking received message count", {
         senderEmail,
         threshold,
       });
 
-      // Fetch up to the threshold number of messages
-      const response = await getMessages(
-        this.client,
-        {
-          query,
-          maxResults: threshold,
-        },
-        this.logger,
-      );
-      const count = response.messages?.length ?? 0;
+      // queryBatchMessages returns at most 20 messages a page, so page until
+      // the threshold is reached.
+      let count = 0;
+      let pageToken: string | undefined;
+      do {
+        const response = await queryBatchMessages(
+          this.client,
+          {
+            fromEmail: senderEmail,
+            maxResults: threshold - count,
+            pageToken,
+          },
+          this.logger,
+        );
+        count += response.messages.length;
+        pageToken = response.messages.length
+          ? response.nextPageToken
+          : undefined;
+      } while (pageToken && count < threshold);
+      count = Math.min(count, threshold);
 
       this.logger.info("Received message count check result", {
         senderEmail,
@@ -1496,6 +1955,19 @@ export class OutlookProvider implements EmailProvider {
       });
       return 0; // Default to 0 on error
     }
+  }
+
+  getAttachmentStream(
+    messageId: string,
+    attachmentId: string,
+    signal?: AbortSignal,
+  ) {
+    return getOutlookAttachmentStream(
+      this.client,
+      messageId,
+      attachmentId,
+      signal,
+    );
   }
 
   async getAttachment(
@@ -1524,16 +1996,26 @@ export class OutlookProvider implements EmailProvider {
     query?: ThreadsQuery;
     maxResults?: number;
     pageToken?: string;
+    messageFormat?: "full" | "metadata";
+    includeBccRecipients?: boolean;
+    skipParticipantMessages?: boolean;
   }): Promise<{
     threads: EmailThread[];
     nextPageToken?: string;
   }> {
+    const senderFilter = options.query?.fromEmail?.trim();
+    const domainFilter = senderFilter?.startsWith("@") ? senderFilter : null;
+    // Graph can't reliably filter on recipients, so pages are scanned here.
+    const recipientFilter = options.query?.toEmail?.trim() || null;
+
     const {
       fromEmail,
       after,
       before,
       isUnread,
       type,
+      folderId,
+      inboxSection,
       labelId,
       labelIds,
       excludeLabelNames,
@@ -1550,7 +2032,8 @@ export class OutlookProvider implements EmailProvider {
       ? requiredLabelIds
       : undefined;
     const resolvedFolderIds = await getFolderIds(this.client, this.logger, {
-      includeDrafts: false,
+      includeDrafts:
+        requiredLabelIds?.some((id) => id.toUpperCase() === "DRAFT") ?? false,
     });
     const cachedCategoryMap = this.client.getCategoryMapCache() || undefined;
     const needsCategoryMapForFiltering = shouldFetchOutlookCategoryMap({
@@ -1582,6 +2065,19 @@ export class OutlookProvider implements EmailProvider {
       excludedLabelIds.size ||
         effectiveRequiredLabelIdsForLocalFiltering?.length,
     );
+    // Graph has no "all mail" folder, so search the whole mailbox and drop
+    // junk and deleted items here, matching Gmail's All Mail.
+    const excludedFolderIds =
+      type === "all" && !hasExplicitLabelFilters && !folderId && !inboxSection
+        ? await getJunkAndDeletedFolderIds(
+            this.client,
+            resolvedFolderIds,
+            this.logger,
+          )
+        : new Set<string>();
+    const filtersPagesLocally = Boolean(
+      domainFilter || recipientFilter || excludedFolderIds.size,
+    );
     const maxResults = options.maxResults || 50;
 
     const fetchThreadPage = async (pageToken?: string) => {
@@ -1594,10 +2090,23 @@ export class OutlookProvider implements EmailProvider {
       let endpoint = "/me/messages";
       const filters: string[] = [];
 
+      // Graph requires the orderby field's filters before all other fields.
+      if (after) {
+        filters.push(`receivedDateTime gt ${after.toISOString()}`);
+      }
+
+      if (before) {
+        filters.push(`receivedDateTime lt ${before.toISOString()}`);
+      }
+
       // Route to appropriate endpoint based on type
       // parentFolderId on messages is a GUID, not a well-known name — always resolve
-      if (type === "sent" && !hasExplicitLabelFilters) {
-        endpoint = "/me/mailFolders('sentitems')/messages";
+      if (folderId) {
+        endpoint = `/me/mailFolders/${encodeURIComponent(folderId)}/messages`;
+      } else if (inboxSection && !hasExplicitLabelFilters) {
+        endpoint = "/me/mailFolders/inbox/messages";
+      } else if (type === "sent" && !hasExplicitLabelFilters) {
+        endpoint = "/me/mailFolders/sentitems/messages";
       } else {
         if (labelId && !labelIds?.length) {
           const labelFilter = await resolveOutlookThreadQueryFilter({
@@ -1616,35 +2125,41 @@ export class OutlookProvider implements EmailProvider {
         }
       }
 
-      if (fromEmail) {
+      if (fromEmail && !domainFilter) {
         const escapedEmail = escapeODataString(fromEmail);
         filters.push(`from/emailAddress/address eq '${escapedEmail}'`);
-      }
-
-      if (after) {
-        filters.push(`receivedDateTime gt ${after.toISOString()}`);
-      }
-
-      if (before) {
-        filters.push(`receivedDateTime lt ${before.toISOString()}`);
       }
 
       if (isUnread) {
         filters.push("isRead eq false");
       }
 
+      // Outlook has no starred folder: a star is a flag on the message, so
+      // this view spans every folder rather than scoping to one.
+      if (type === "starred" && !hasExplicitLabelFilters) {
+        filters.push("flag/flagStatus eq 'flagged'");
+      }
+
+      if (inboxSection && !folderId) {
+        filters.push(`inferenceClassification eq '${inboxSection}'`);
+      }
+
       const filter = filters.length > 0 ? filters.join(" and ") : undefined;
 
       let request = client
         .api(endpoint)
-        .select(MESSAGE_SELECT_FIELDS)
+        .select(
+          options.messageFormat === "metadata"
+            ? MESSAGE_LIST_SELECT_FIELDS
+            : MESSAGE_SELECT_FIELDS,
+        )
         .top(maxResults);
 
       if (filter) {
-        request = request.filter(filter);
+        request = request.filter(encodeODataFilter(filter));
       }
 
-      if (!fromEmail) {
+      if (!fromEmail || domainFilter) {
         request = request.orderby("receivedDateTime DESC");
       }
 
@@ -1662,6 +2177,36 @@ export class OutlookProvider implements EmailProvider {
 
     do {
       const response = await fetchThreadPage(nextPageTokenToFetch);
+      if (domainFilter) {
+        response.value = response.value.filter((message: Message) =>
+          matchesSenderFilter(
+            message.from?.emailAddress?.address ?? "",
+            domainFilter,
+          ),
+        );
+      }
+      if (recipientFilter) {
+        response.value = response.value.filter((message: Message) =>
+          [
+            ...(message.toRecipients ?? []),
+            ...(message.ccRecipients ?? []),
+            ...(options.includeBccRecipients
+              ? (message.bccRecipients ?? [])
+              : []),
+          ].some((recipient) =>
+            matchesSenderFilter(
+              recipient.emailAddress?.address ?? "",
+              recipientFilter,
+            ),
+          ),
+        );
+      }
+      if (excludedFolderIds.size) {
+        response.value = response.value.filter(
+          (message: Message) =>
+            !excludedFolderIds.has(message.parentFolderId ?? ""),
+        );
+      }
       const currentPageIndex = fetchedPages.length;
       fetchedPages.push({
         pageToken: nextPageTokenToFetch,
@@ -1680,7 +2225,14 @@ export class OutlookProvider implements EmailProvider {
       collectedMessages.push(...response.value);
       nextPageToken = response["@odata.nextLink"];
 
-      if (!requiresLocalLabelFiltering || !nextPageToken) break;
+      // Graph search caps results and cannot preserve OData filters. Scan
+      // normal query pages instead, bounding sparse local scans per request.
+      if (
+        (!requiresLocalLabelFiltering && !filtersPagesLocally) ||
+        !nextPageToken ||
+        (filtersPagesLocally && fetchedPages.length >= 5)
+      )
+        break;
 
       const matchedThreads = buildOutlookThreadsFromMessages({
         messages: collectedMessages,
@@ -1737,10 +2289,129 @@ export class OutlookProvider implements EmailProvider {
 
     threads = threads.slice(0, maxResults);
 
+    if (
+      options.messageFormat === "metadata" &&
+      !options.skipParticipantMessages
+    ) {
+      threads = await addOutlookThreadParticipantMessages({
+        client: this.client,
+        threads,
+        logger: this.logger,
+      });
+    }
+
     return {
       threads,
       nextPageToken,
     };
+  }
+
+  async searchThreads(options: {
+    query: string;
+    maxResults?: number;
+    pageToken?: string;
+    messageFormat?: "full" | "metadata";
+    includeSpamTrash?: boolean;
+    folder?: "spam" | "trash";
+    labelIds?: string[];
+  }): Promise<{
+    threads: EmailThread[];
+    nextPageToken?: string;
+  }> {
+    const compiled = withOutlookSpamTrashFolder(
+      compileOutlookThreadSearch(options.query),
+      options.folder ?? spamTrashFolderFromLabels(options.labelIds),
+    );
+    if (isEmptyOutlookSearch(compiled)) return { threads: [] };
+
+    const client = this.client.getClient();
+    const [folderIds, categoryMap] = await Promise.all([
+      getFolderIds(this.client, this.logger, { includeDrafts: true }),
+      getCategoryMap(this.client, this.logger),
+    ]);
+
+    const folderId = await resolveOutlookSearchFolderId({
+      compiled,
+      folderIds,
+      getFolders: () => this.getFolders(),
+    });
+    if ((compiled.folderKey || compiled.folderName) && !folderId) {
+      return { threads: [] };
+    }
+
+    const apiPath = folderId
+      ? `/me/mailFolders/${encodeURIComponent(folderId)}/messages`
+      : "/me/messages";
+    const selectFields =
+      options.messageFormat === "metadata"
+        ? MESSAGE_LIST_SELECT_FIELDS
+        : MESSAGE_SELECT_FIELDS;
+
+    const requiredLabelIds: string[] = [];
+    if (compiled.search) {
+      if (compiled.flagged) requiredLabelIds.push(OutlookLabel.STARRED);
+      if (compiled.category) {
+        requiredLabelIds.push(
+          categoryMap.get(compiled.category) ?? compiled.category,
+        );
+      }
+    }
+
+    const maxResults = options.maxResults || 25;
+    const needsLocalScopeFilter = requiredLabelIds.length > 0;
+    const collectedMessages: Message[] = [];
+    let nextPageTokenToFetch = options.pageToken;
+    let nextPageToken: string | undefined;
+
+    do {
+      const pageLink = resolveMicrosoftGraphNextLink(nextPageTokenToFetch);
+      const response: { value: Message[]; "@odata.nextLink"?: string } =
+        pageLink
+          ? await client.api(pageLink).get()
+          : await fetchOutlookSearchPage({
+              client,
+              apiPath,
+              selectFields,
+              compiled,
+              maxResults,
+            });
+
+      collectedMessages.push(...response.value);
+      nextPageToken = response["@odata.nextLink"];
+
+      if (!needsLocalScopeFilter || !nextPageToken) break;
+
+      const matchedThreads = buildOutlookThreadsFromMessages({
+        messages: collectedMessages,
+        folderIds,
+        categoryMap,
+        excludedLabelIds: new Set(),
+        requiredLabelIds,
+        logger: this.logger,
+      });
+      if (matchedThreads.length >= maxResults) break;
+
+      nextPageTokenToFetch = nextPageToken;
+    } while (nextPageTokenToFetch);
+
+    let threads = buildOutlookThreadsFromMessages({
+      messages: collectedMessages,
+      folderIds,
+      categoryMap,
+      excludedLabelIds: new Set(),
+      requiredLabelIds: requiredLabelIds.length ? requiredLabelIds : undefined,
+      logger: this.logger,
+    }).slice(0, maxResults);
+
+    if (options.messageFormat === "metadata") {
+      threads = await addOutlookThreadParticipantMessages({
+        client: this.client,
+        threads,
+        logger: this.logger,
+      });
+    }
+
+    return { threads, nextPageToken };
   }
 
   async hasPreviousCommunicationsWithSenderOrDomain(options: {
@@ -1766,7 +2437,7 @@ export class OutlookProvider implements EmailProvider {
         this.client
           .getClient()
           .api("/me/messages")
-          .search(`"to:@${escapedKqlDomain}"`)
+          .search(encodeURIComponent(`"to:@${escapedKqlDomain}"`))
           .top(5)
           .select("id,sentDateTime")
           .get(),
@@ -1774,7 +2445,7 @@ export class OutlookProvider implements EmailProvider {
         this.client
           .getClient()
           .api("/me/messages")
-          .search(`"from:@${escapedKqlDomain}"`)
+          .search(encodeURIComponent(`"from:@${escapedKqlDomain}"`))
           .top(5)
           .select("id,receivedDateTime")
           .get(),
@@ -1813,7 +2484,7 @@ export class OutlookProvider implements EmailProvider {
       this.client
         .getClient()
         .api("/me/messages")
-        .search(sentSearch)
+        .search(encodeURIComponent(sentSearch))
         .top(5) // Increase top to account for potential future messages we filter out
         .select("id,sentDateTime")
         .get(),
@@ -1821,7 +2492,7 @@ export class OutlookProvider implements EmailProvider {
       this.client
         .getClient()
         .api("/me/messages")
-        .filter(receivedFilter)
+        .filter(encodeODataFilter(receivedFilter))
         .top(2)
         .select("id")
         .get(),
@@ -1929,12 +2600,106 @@ export class OutlookProvider implements EmailProvider {
     }
   }
 
+  async archiveMessages(
+    messageIds: string[],
+    _labelId?: string,
+  ): Promise<void> {
+    await this.moveMessageSnapshots(messageIds, "archive");
+  }
+
+  async getSnoozeFolderIds() {
+    const { archive, inbox } = await getFolderIds(this.client, this.logger, {
+      includeDrafts: false,
+    });
+    return archive && inbox
+      ? { archiveFolderId: archive, inboxFolderId: inbox }
+      : null;
+  }
+
+  async unarchiveMessages(messageIds: string[]): Promise<void> {
+    await this.moveMessageSnapshots(messageIds, "inbox");
+  }
+
+  async trashMessages(messageIds: string[]): Promise<void> {
+    await this.moveMessageSnapshots(messageIds, "deleteditems");
+  }
+
+  async untrashMessages(messageIds: string[]): Promise<void> {
+    await this.moveMessageSnapshots(messageIds, "inbox");
+  }
+
+  async markMessagesStarredState(
+    messageIds: string[],
+    starred: boolean,
+  ): Promise<void> {
+    await mapWithConcurrency([...new Set(messageIds)], 4, async (messageId) => {
+      try {
+        await markStarredMessage({
+          client: this.client,
+          messageId,
+          starred,
+          logger: this.logger,
+        });
+      } catch (error) {
+        if (extractErrorInfo(error).status !== 404) throw error;
+      }
+    });
+  }
+
+  async markMessagesReadState(
+    messageIds: string[],
+    read: boolean,
+  ): Promise<void> {
+    await mapWithConcurrency([...new Set(messageIds)], 4, async (messageId) => {
+      try {
+        // Idempotent absolute write: safe to retry on conflicts and network errors.
+        await withMicrosoftGraphRetry(
+          () =>
+            this.client
+              .getClient()
+              .api(`/me/messages/${messageId}`)
+              .patch({ isRead: read }),
+          this.logger,
+        );
+      } catch (error) {
+        if (extractErrorInfo(error).status !== 404) throw error;
+      }
+    });
+  }
+
+  private async moveMessageSnapshots(
+    messageIds: string[],
+    destinationId: "archive" | "deleteditems" | "inbox",
+  ) {
+    for (const batch of chunk([...new Set(messageIds)], 4)) {
+      const moves = await Promise.allSettled(
+        batch.map(async (messageId) => {
+          try {
+            await withMicrosoftGraphWriteRetry(
+              () =>
+                this.client
+                  .getClient()
+                  .api(`/me/messages/${messageId}/move`)
+                  .post({ destinationId }),
+              this.logger,
+            );
+          } catch (error) {
+            if (extractErrorInfo(error).status !== 404) throw error;
+          }
+        }),
+      );
+      // Let the caller release its mailbox lease only after the started moves settle.
+      const failure = moves.find((move) => move.status === "rejected");
+      if (failure) throw failure.reason;
+    }
+  }
+
   async bulkArchiveFromSenders(
     fromEmails: string[],
     ownerEmail: string,
     emailAccountId: string,
-  ): Promise<void> {
-    await moveMessagesForSenders({
+  ): Promise<number> {
+    return moveMessagesForSenders({
       client: this.client,
       senders: fromEmails,
       destinationId: "archive",
@@ -1986,8 +2751,42 @@ export class OutlookProvider implements EmailProvider {
     );
   }
 
+  async renameFolder(folderId: string, name: string): Promise<void> {
+    await renameOutlookFolder(this.client, folderId, name, this.logger);
+  }
+
+  async deleteFolder(folderId: string): Promise<void> {
+    await deleteOutlookFolder(this.client, folderId, this.logger);
+  }
+
   async getFolders() {
-    return await getOutlookFolderTree(this.client, undefined, this.logger);
+    const [folders, folderIds] = await Promise.all([
+      getOutlookFolderTree(this.client, undefined, this.logger),
+      getFolderIds(this.client, this.logger),
+    ]);
+    return addOutlookSystemFolderTypes(folders, folderIds);
+  }
+
+  async getForwardingAddresses(): Promise<string[]> {
+    // Graph has no equivalent of Gmail's verified forwarding addresses list
+    return [];
+  }
+
+  async getFolderCounts(): Promise<EmailFolderCount[]> {
+    const folders = await this.getFolders();
+    return flattenOutlookFolders(folders).map((folder) => ({
+      id: folder.id,
+      name: folder.displayName,
+      total: folder.totalItemCount ?? 0,
+      unread: folder.unreadItemCount ?? 0,
+      systemType: folder.systemType,
+    }));
+  }
+
+  // Graph can't list the aliases a mailbox may send from, and sending from one
+  // depends on a tenant setting, so Outlook mail always uses the account address.
+  async getSendAsAddresses(): Promise<SendAsAddress[]> {
+    return [];
   }
 
   async getSignatures(): Promise<EmailSignature[]> {
@@ -2026,11 +2825,11 @@ export class OutlookProvider implements EmailProvider {
   }
 
   async getInboxStats(): Promise<{ total: number; unread: number }> {
-    const folder = await withOutlookRetry(
+    const folder = await withMicrosoftGraphRetry(
       () =>
         this.client
           .getClient()
-          .api("/me/mailFolders('inbox')")
+          .api("/me/mailFolders/inbox")
           .select("totalItemCount,unreadItemCount")
           .get(),
       this.logger,
@@ -2112,6 +2911,8 @@ function getRequiredOutlookThreadLabelIds({
       return ["SENT"];
     case "spam":
       return ["SPAM"];
+    case "starred":
+      return ["STARRED"];
     case "trash":
       return ["TRASH"];
     case "unread":
@@ -2127,6 +2928,36 @@ function getRequiredOutlookThreadLabelIds({
   }
 }
 
+// Deleting a folder moves it under Deleted Items, so its mail keeps the
+// subfolder's ID as parentFolderId.
+async function getJunkAndDeletedFolderIds(
+  client: OutlookClient,
+  folderIds: Record<string, string>,
+  logger: Logger,
+) {
+  const rootIds = [folderIds.deleteditems, folderIds.junkemail].filter(
+    (id): id is string => Boolean(id),
+  );
+  const excludedIds = new Set(rootIds);
+  await Promise.all(
+    rootIds.map(async (rootId) => {
+      try {
+        const childFolders = await getOutlookChildFolders(
+          client,
+          rootId,
+          logger,
+        );
+        for (const folder of flattenOutlookFolders(childFolders)) {
+          excludedIds.add(folder.id);
+        }
+      } catch (error) {
+        logger.warn("Failed to load junk or deleted subfolders", { error });
+      }
+    }),
+  );
+  return excludedIds;
+}
+
 function getDefaultOutlookThreadFolderFilter({
   folderIds,
   type,
@@ -2135,22 +2966,8 @@ function getDefaultOutlookThreadFolderFilter({
   type?: string | null;
 }): string | undefined {
   switch (type) {
-    case "all": {
-      const folderClauses: string[] = [];
-      if (folderIds.inbox) {
-        folderClauses.push(
-          `parentFolderId eq '${escapeODataString(folderIds.inbox)}'`,
-        );
-      }
-      if (folderIds.archive) {
-        folderClauses.push(
-          `parentFolderId eq '${escapeODataString(folderIds.archive)}'`,
-        );
-      }
-      return folderClauses.length > 0
-        ? `(${folderClauses.join(" or ")})`
-        : undefined;
-    }
+    case "all":
+      return;
     case "archive":
       return folderIds.archive
         ? `parentFolderId eq '${escapeODataString(folderIds.archive)}'`
@@ -2369,6 +3186,48 @@ function buildOutlookThreadsFromMessages({
     });
 }
 
+async function addOutlookThreadParticipantMessages({
+  client,
+  threads,
+  logger,
+}: {
+  client: OutlookClient;
+  threads: EmailThread[];
+  logger: Logger;
+}): Promise<EmailThread[]> {
+  try {
+    const messagesByThreadId = await getThreadParticipantMessagesInBatches({
+      client,
+      threadIds: threads.map((thread) => thread.id),
+      logger,
+    });
+
+    return threads.map((thread) => {
+      const messages = messagesByThreadId.get(thread.id);
+      if (!messages?.length) return thread;
+
+      const participantMessages = [...messages]
+        .sort(
+          (left, right) =>
+            new Date(left.receivedDateTime || 0).getTime() -
+            new Date(right.receivedDateTime || 0).getTime(),
+        )
+        .map((message) => {
+          const { from, to } = convertMessage(message).headers;
+          return { headers: { from, to } };
+        });
+
+      return { ...thread, participantMessages };
+    });
+  } catch (error) {
+    logger.warn("Failed to hydrate Outlook thread participants", {
+      error,
+      threadCount: threads.length,
+    });
+    return threads;
+  }
+}
+
 async function ensureOutlookRequiredCategoryMap({
   client,
   logger,
@@ -2516,4 +3375,94 @@ function mapOutlookPresetColor(
     preset && OUTLOOK_COLOR_MAP[preset as keyof typeof OUTLOOK_COLOR_MAP];
   if (!backgroundColor) return;
   return { backgroundColor, textColor: null };
+}
+
+async function resolveOutlookSearchFolderId({
+  compiled,
+  folderIds,
+  getFolders,
+}: {
+  compiled: CompiledOutlookSearch;
+  folderIds: Record<string, string>;
+  getFolders: () => ReturnType<OutlookProvider["getFolders"]>;
+}): Promise<string | undefined> {
+  if (compiled.folderKey) return folderIds[compiled.folderKey];
+  if (!compiled.folderName) return;
+
+  const folders = flattenOutlookFolders(await getFolders());
+  const normalized = compiled.folderName.toLowerCase();
+  const byPath = folders.find(
+    (folder) => folder.path.toLowerCase() === normalized,
+  );
+  if (byPath) return byPath.id;
+
+  const byName = folders.filter(
+    (folder) => folder.displayName.toLowerCase() === normalized,
+  );
+  if (byName.length === 1) return byName[0].id;
+}
+
+async function fetchOutlookSearchPage({
+  client,
+  apiPath,
+  selectFields,
+  compiled,
+  maxResults,
+}: {
+  client: ReturnType<OutlookClient["getClient"]>;
+  apiPath: string;
+  selectFields: string;
+  compiled: CompiledOutlookSearch;
+  maxResults?: number;
+}): Promise<{ value: Message[]; "@odata.nextLink"?: string }> {
+  // Graph forbids combining $search with $filter/$orderby and caps page size at 25.
+  let request = client.api(apiPath).select(selectFields);
+  if (compiled.search) {
+    // The Graph SDK does not URL-encode $search, so a raw "#" or "&" would cut the query off.
+    request = request.search(encodeURIComponent(compiled.search));
+  } else {
+    const filters: string[] = [];
+    if (compiled.flagged) filters.push("flag/flagStatus eq 'flagged'");
+    if (compiled.category) {
+      filters.push(
+        `categories/any(c:c eq '${escapeODataString(compiled.category)}')`,
+      );
+    }
+    if (filters.length)
+      request = request.filter(encodeODataFilter(filters.join(" and ")));
+  }
+
+  return request.top(Math.min(maxResults || 25, 25)).get();
+}
+
+function spamTrashFolderFromLabels(
+  labelIds: string[] | undefined,
+): "spam" | "trash" | undefined {
+  if (labelIds?.includes("SPAM")) return "spam";
+  if (labelIds?.includes("TRASH")) return "trash";
+}
+
+function withOutlookSpamTrashFolder(
+  compiled: CompiledOutlookSearch,
+  folder: "spam" | "trash" | undefined,
+): CompiledOutlookSearch {
+  if (!folder || compiled.folderKey || compiled.folderName) return compiled;
+  return {
+    ...compiled,
+    folderKey: folder === "spam" ? "junkemail" : "deleteditems",
+  };
+}
+
+async function outlookSpamTrashFolderId({
+  client,
+  logger,
+  folder,
+}: {
+  client: OutlookClient;
+  logger: Logger;
+  folder?: "spam" | "trash";
+}) {
+  if (!folder) return;
+  const folderIds = await getFolderIds(client, logger);
+  return folder === "spam" ? folderIds.junkemail : folderIds.deleteditems;
 }

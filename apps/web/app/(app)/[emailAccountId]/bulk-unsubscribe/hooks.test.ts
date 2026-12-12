@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
+import { createElement } from "react";
 import { act, renderHook } from "@testing-library/react";
+import useSWR, { SWRConfig } from "swr";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NewsletterStatus } from "@/generated/prisma/enums";
 import type { Row } from "@/app/(app)/[emailAccountId]/bulk-unsubscribe/types";
@@ -12,6 +14,8 @@ const {
   decrementCreditMock,
   queueArchiveSendersMock,
   addToArchiveSenderThreadQueueMock,
+  enqueueThreadMailMutationBatchMock,
+  fetchAllSenderThreadsMock,
   toastErrorMock,
   captureExceptionMock,
 } = vi.hoisted(() => ({
@@ -20,6 +24,8 @@ const {
   decrementCreditMock: vi.fn(),
   queueArchiveSendersMock: vi.fn(),
   addToArchiveSenderThreadQueueMock: vi.fn(),
+  enqueueThreadMailMutationBatchMock: vi.fn(),
+  fetchAllSenderThreadsMock: vi.fn(),
   toastErrorMock: vi.fn(),
   captureExceptionMock: vi.fn(),
 }));
@@ -40,7 +46,13 @@ vi.mock("@/store/archive-sender-queue", () => ({
   }),
 }));
 
-vi.mock("@/store/archive-queue", () => ({ deleteEmails: vi.fn() }));
+vi.mock("@/store/fetch-sender-threads", () => ({
+  fetchAllSenderThreads: fetchAllSenderThreadsMock,
+}));
+
+vi.mock("@/utils/mail-engine/thread-mail-mutations", () => ({
+  enqueueThreadMailMutationBatch: enqueueThreadMailMutationBatchMock,
+}));
 
 vi.mock("@/utils/actions/mail-bulk-action", () => ({
   bulkArchiveAction: vi.fn(),
@@ -54,8 +66,6 @@ vi.mock("@/hooks/useProductAnalytics", () => ({
 vi.mock("next-safe-action/hooks", () => ({
   useAction: () => ({ executeAsync: vi.fn(), isExecuting: false }),
 }));
-
-vi.mock("@/utils/fetch", () => ({ fetchWithAccount: vi.fn() }));
 
 vi.mock("@/utils/error", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/utils/error")>();
@@ -81,6 +91,7 @@ import {
   useAutoArchive,
   useBulkAutoArchive,
   useBulkUnsubscribe,
+  useDeleteAllFromSender,
   useUnsubscribe,
 } from "./hooks";
 
@@ -108,6 +119,66 @@ describe("bulk unsubscribe hooks", () => {
     decrementCreditMock.mockResolvedValue(undefined);
     queueArchiveSendersMock.mockResolvedValue(1);
     addToArchiveSenderThreadQueueMock.mockResolvedValue(undefined);
+    enqueueThreadMailMutationBatchMock.mockResolvedValue({
+      batchId: "batch",
+      mutations: [],
+    });
+    fetchAllSenderThreadsMock.mockResolvedValue({ threads: [] });
+  });
+
+  describe("useDeleteAllFromSender", () => {
+    it("queues every exact sender thread snapshot before clearing loading", async () => {
+      const threads = [
+        { id: "thread-1", messages: [{ id: "message-1" }] },
+        { id: "thread-2", messages: [{ id: "message-2" }] },
+      ];
+      fetchAllSenderThreadsMock.mockResolvedValue({ threads });
+      const posthog = { capture: vi.fn() };
+      const { result } = renderHook(() =>
+        useDeleteAllFromSender({
+          item: getRow(),
+          posthog: posthog as never,
+          emailAccountId: EMAIL_ACCOUNT_ID,
+        }),
+      );
+
+      await act(async () => result.current.onDeleteAll());
+
+      expect(fetchAllSenderThreadsMock).toHaveBeenCalledWith({
+        sender: SENDER,
+        scope: "all",
+        emailAccountId: EMAIL_ACCOUNT_ID,
+      });
+      expect(enqueueThreadMailMutationBatchMock).toHaveBeenCalledWith({
+        emailAccountId: EMAIL_ACCOUNT_ID,
+        payload: { kind: "trash" },
+        threads,
+      });
+      expect(result.current.deleteAllLoading).toBe(false);
+    });
+
+    it("handles durable storage rejection and still clears loading", async () => {
+      fetchAllSenderThreadsMock.mockResolvedValue({
+        threads: [{ id: "thread-1", messages: [{ id: "message-1" }] }],
+      });
+      enqueueThreadMailMutationBatchMock.mockRejectedValue(
+        new Error("storage unavailable"),
+      );
+      const { result } = renderHook(() =>
+        useDeleteAllFromSender({
+          item: getRow(),
+          posthog: { capture: vi.fn() } as never,
+          emailAccountId: EMAIL_ACCOUNT_ID,
+        }),
+      );
+
+      await act(async () => result.current.onDeleteAll());
+
+      expect(result.current.deleteAllLoading).toBe(false);
+      expect(captureExceptionMock).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "storage unavailable" }),
+      );
+    });
   });
 
   describe("useAutoArchive", () => {
@@ -282,6 +353,83 @@ describe("bulk unsubscribe hooks", () => {
         }),
       );
     });
+
+    it("counts a sender that rejects automatic unsubscribe as a failure without reporting it", async () => {
+      unsubscribeSenderActionMock.mockResolvedValue({
+        data: { unsubscribe: { success: false } },
+      });
+
+      const { result } = renderHook(() =>
+        useBulkUnsubscribe({ ...sharedHookArgs, filter: "all" }),
+      );
+
+      let outcome: Awaited<ReturnType<typeof result.current.onBulkUnsubscribe>>;
+      await act(async () => {
+        outcome = await result.current.onBulkUnsubscribe([
+          getRow({ unsubscribeLink: "https://example.com/unsubscribe" }),
+        ]);
+      });
+
+      expect(outcome!).toEqual(
+        expect.objectContaining({ successCount: 0, failureCount: 1 }),
+      );
+      expect(captureExceptionMock).not.toHaveBeenCalled();
+      expect(decrementCreditMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps unsubscribing after the SWR provider unmounts mid-run", async () => {
+      let resolveFirst: (value: unknown) => void = () => {};
+      unsubscribeSenderActionMock
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFirst = resolve;
+            }),
+        )
+        .mockResolvedValue({ data: { unsubscribe: { success: true } } });
+
+      const provider = new Map();
+      const { result, unmount } = renderHook(
+        () => {
+          const { mutate } = useSWR("/api/user/stats/newsletters", () => ({
+            newsletters: [],
+          }));
+          return useBulkUnsubscribe({
+            ...sharedHookArgs,
+            mutate,
+            filter: "all",
+          });
+        },
+        {
+          wrapper: ({ children }) =>
+            createElement(
+              SWRConfig,
+              { value: { provider: () => provider } },
+              children,
+            ),
+        },
+      );
+
+      const run = result.current.onBulkUnsubscribe([
+        getRow({
+          name: "first@example.com",
+          unsubscribeLink: "https://example.com/unsubscribe/first",
+        }),
+        getRow({
+          name: "second@example.com",
+          unsubscribeLink: "https://example.com/unsubscribe/second",
+        }),
+      ]);
+
+      unmount();
+      resolveFirst({ data: { unsubscribe: { success: true } } });
+
+      await expect(run).resolves.toEqual(
+        expect.objectContaining({ successCount: 2, failureCount: 0 }),
+      );
+      expect(unsubscribeSenderActionMock).toHaveBeenCalledTimes(2);
+      expect(captureExceptionMock).not.toHaveBeenCalled();
+    });
   });
 
   describe("useApproveButton", () => {
@@ -405,6 +553,10 @@ describe("bulk unsubscribe hooks", () => {
 
       expect(toastErrorMock).toHaveBeenCalledWith(
         EMAIL_PROVIDER_RATE_LIMIT_MESSAGE,
+        // The sender was not unsubscribed, so their own page is still offered.
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Open page" }),
+        }),
       );
       expect(captureExceptionMock).not.toHaveBeenCalled();
       expect(queueArchiveSendersMock).not.toHaveBeenCalled();

@@ -1,10 +1,10 @@
 "use client";
 
+import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { ButtonCheckbox } from "@/components/ButtonCheckbox";
-import { DomainIcon } from "@/components/charts/DomainIcon";
+import { SenderIcon } from "@/components/SenderIcon";
 import { Progress } from "@/components/ui/progress";
 import type { NewsletterStatsResponse } from "@/app/api/user/stats/newsletters/route";
-import { extractDomainFromEmail } from "@/utils/email";
 import { cn } from "@/utils";
 
 type Newsletter = NewsletterStatsResponse["newsletters"][number];
@@ -28,26 +28,25 @@ export function UnsubscribeSuggestionRow({
   progressClassName?: string;
   labelClassName?: string;
 }) {
+  const { t } = useLingui();
+  const senderName = sender.fromName || sender.name;
+
   const content = (
     <>
       <ButtonCheckbox
-        label={`Select ${sender.fromName || sender.name}`}
+        label={t`Select ${senderName}`}
         checked={checked}
         onChange={onToggle}
       />
 
-      <DomainIcon
-        domain={extractDomainFromEmail(sender.name) || sender.name}
-        size={iconSize}
-        variant="circular"
-      />
+      <SenderIcon email={sender.name} name={sender.fromName} size={iconSize} />
 
       <div className="min-w-0 flex-1">
         <div className="truncate text-sm font-medium text-foreground">
-          {sender.fromName || sender.name}
+          {senderName}
         </div>
         <div className="truncate text-xs text-muted-foreground">
-          {sender.value} {sender.value === 1 ? "email" : "emails"}
+          <Plural value={sender.value} one="# email" other="# emails" />
         </div>
       </div>
 
@@ -104,7 +103,7 @@ function ReadPercentage({
           labelClassName,
         )}
       >
-        {readPercentage}% read
+        <Trans>{readPercentage}% read</Trans>
       </span>
     </div>
   );

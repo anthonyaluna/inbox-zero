@@ -18,6 +18,8 @@ export async function getBatchWithRetry<TRaw, TParsed>({
   accessToken,
   parse,
   logger,
+  queryString,
+  batchUrl,
   retryCount = 0,
   retryError,
 }: {
@@ -26,6 +28,8 @@ export async function getBatchWithRetry<TRaw, TParsed>({
   accessToken: string;
   parse: (item: TRaw) => TParsed;
   logger: Logger;
+  queryString?: string;
+  batchUrl?: string;
   retryCount?: number;
   retryError?: BatchError["error"];
 }): Promise<TParsed[]> {
@@ -39,6 +43,8 @@ export async function getBatchWithRetry<TRaw, TParsed>({
       accessToken,
       parse,
       logger,
+      queryString,
+      batchUrl,
       retryCount,
       retryError,
     });
@@ -54,6 +60,8 @@ async function getBatchChunkWithRetry<TRaw, TParsed>({
   accessToken,
   parse,
   logger,
+  queryString,
+  batchUrl,
   retryCount,
   retryError,
 }: {
@@ -62,6 +70,8 @@ async function getBatchChunkWithRetry<TRaw, TParsed>({
   accessToken: string;
   parse: (item: TRaw) => TParsed;
   logger: Logger;
+  queryString?: string;
+  batchUrl?: string;
   retryCount: number;
   retryError?: BatchError["error"];
 }): Promise<TParsed[]> {
@@ -73,11 +83,9 @@ async function getBatchChunkWithRetry<TRaw, TParsed>({
       logger,
     });
 
-  const batch: (TRaw | BatchError)[] = await getBatch(
-    ids,
-    endpoint,
-    accessToken,
-  );
+  const batch: (TRaw | BatchError)[] = batchUrl
+    ? await getBatch(ids, endpoint, accessToken, queryString, batchUrl)
+    : await getBatch(ids, endpoint, accessToken, queryString);
 
   if (batch.some((item) => isBatchError(item) && item.error.code === 401)) {
     logger.error("Error fetching batch", { firstBatchItem: batch?.[0] });
@@ -168,6 +176,8 @@ async function getBatchChunkWithRetry<TRaw, TParsed>({
         retryCount: nextRetryCount,
         retryError: lastRetryableError,
         logger,
+        queryString,
+        batchUrl,
       });
       refetched.push(...chunkResults);
     }

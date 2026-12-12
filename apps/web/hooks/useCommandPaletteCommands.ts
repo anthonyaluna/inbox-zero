@@ -1,5 +1,6 @@
 "use client";
 
+import { useLingui } from "@lingui/react/macro";
 import { useMemo } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -10,16 +11,18 @@ import {
   ScrollTextIcon,
   UsersIcon,
   ShieldCheckIcon,
-  type LucideIcon,
   CalendarIcon,
   FileTextIcon,
   BrushIcon,
   ZapIcon,
+  InboxIcon,
   MailsIcon,
+  SlidersHorizontalIcon,
 } from "lucide-react";
+import { env } from "@/env";
 import type { Command } from "@/lib/commands/types";
+import { useSettingsDialog } from "@/hooks/useSettingsDialog";
 import { useRules } from "@/hooks/useRules";
-import { useUser } from "@/hooks/useUser";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { prefixPath } from "@/utils/path";
 import {
@@ -28,42 +31,117 @@ import {
   useMeetingBriefsEnabled,
 } from "@/hooks/useFeatureFlags";
 import { isGoogleProvider } from "@/utils/email/provider-types";
+import {
+  getMailNavPath,
+  MAILBOX_ITEMS,
+} from "@/app/(app)/[emailAccountId]/mail/MailSidebar";
 
-interface NavigationItem {
-  href: string;
-  icon: LucideIcon;
-  keywords?: string[];
-  name: string;
-}
-
-function useNavigationItems(): NavigationItem[] {
+export function useCommandPaletteCommands({
+  enabled = true,
+}: {
+  enabled?: boolean;
+} = {}) {
+  const { i18n, t } = useLingui();
+  const router = useRouter();
+  const { openSettings } = useSettingsDialog();
   const { emailAccountId, provider } = useAccount();
+  const { data: rulesData, isLoading: rulesLoading } = useRules(
+    undefined,
+    enabled,
+  );
   const showCleaner = useCleanerEnabled();
   const showMeetingBriefs = useMeetingBriefsEnabled();
   const showIntegrations = useIntegrationsEnabled();
 
-  return useMemo(
-    () => [
+  const commands = useMemo<Command[]>(() => {
+    const generalSettingsCommands: Command[] = [
+      {
+        id: "settings-general",
+        label: t`Settings`,
+        description: t`General account settings`,
+        icon: SettingsIcon,
+        section: "settings",
+        priority: 1,
+        keywords: ["settings", "preferences", "configuration"],
+        action: () => {
+          openSettings();
+        },
+      },
+      ...(env.NEXT_PUBLIC_MAIL_APP_ENABLED
+        ? [
+            {
+              id: "settings-mail-setup",
+              label: t`Mail setup`,
+              description: t`Layout, tabs and bundles`,
+              icon: SlidersHorizontalIcon,
+              section: "settings" as const,
+              priority: 2,
+              keywords: ["mail onboarding", "setup", "layout", "tabs", "split"],
+              action: () =>
+                router.push(prefixPath(emailAccountId, "/mail?setup=1")),
+            },
+          ]
+        : []),
+    ];
+    // Kept even while a conversation is selected: jumping to another mailbox
+    // is as likely then as from anywhere else.
+    const mailboxItems = env.NEXT_PUBLIC_MAIL_APP_ENABLED ? MAILBOX_ITEMS : [];
+    const mailboxCommands: Command[] = mailboxItems.map((item, index) => {
+      const mailbox = i18n._(item.label);
+      return {
+        id: `nav-mailbox-${item.type}`,
+        label: t`Go to ${mailbox}`,
+        icon: item.Icon,
+        section: "navigation",
+        priority: index + 30,
+        keywords: [item.name.toLowerCase(), "mailbox", "folder"],
+        action: () =>
+          router.push(
+            prefixPath(
+              emailAccountId,
+              getMailNavPath({ kind: "type", type: item.type }),
+            ),
+          ),
+      };
+    });
+    if (!enabled) return [...mailboxCommands, ...generalSettingsCommands];
+
+    const navigationItems = [
+      ...(env.NEXT_PUBLIC_MAIL_APP_ENABLED
+        ? [
+            {
+              name: "Mail",
+              label: t`Go to Mail`,
+              href: prefixPath(emailAccountId, "/mail"),
+              icon: InboxIcon,
+              keywords: ["mail", "inbox", "email"],
+            },
+          ]
+        : []),
       {
         name: "Assistant",
+        label: t`Go to Assistant`,
         href: prefixPath(emailAccountId, "/automation"),
         icon: SparklesIcon,
         keywords: ["ai", "assistant", "rules", "auto"],
       },
       {
         name: "Bulk Unsubscribe",
+        label: t`Go to Bulk Unsubscribe`,
         href: prefixPath(emailAccountId, "/bulk-unsubscribe"),
         icon: MailsIcon,
         keywords: ["unsubscribe", "newsletters", "spam"],
       },
       {
         name: "Analytics",
+        label: t`Go to Analytics`,
         href: prefixPath(emailAccountId, "/stats"),
         icon: BarChartBigIcon,
         keywords: ["statistics", "charts", "data"],
       },
       {
         name: "Calendars",
+        label: t`Go to Calendars`,
         href: prefixPath(emailAccountId, "/calendars"),
         icon: CalendarIcon,
         keywords: ["calendar", "scheduling", "meetings"],
@@ -72,6 +150,7 @@ function useNavigationItems(): NavigationItem[] {
         ? [
             {
               name: "Integrations",
+              label: t`Go to Integrations`,
               href: prefixPath(emailAccountId, "/integrations"),
               icon: ZapIcon,
               keywords: ["integrations", "apps", "connect"],
@@ -82,6 +161,7 @@ function useNavigationItems(): NavigationItem[] {
         ? [
             {
               name: "Meeting Briefs",
+              label: t`Go to Meeting Briefs`,
               href: prefixPath(emailAccountId, "/briefs"),
               icon: FileTextIcon,
               keywords: ["briefs", "meeting", "summaries"],
@@ -92,6 +172,7 @@ function useNavigationItems(): NavigationItem[] {
         ? [
             {
               name: "Deep Clean",
+              label: t`Go to Deep Clean`,
               href: prefixPath(emailAccountId, "/clean"),
               icon: BrushIcon,
               keywords: ["clean", "organize", "tidy"],
@@ -100,58 +181,29 @@ function useNavigationItems(): NavigationItem[] {
         : []),
       {
         name: "Cold Email Blocker",
+        label: t`Go to Cold Email Blocker`,
         href: prefixPath(emailAccountId, "/cold-email-blocker"),
         icon: ShieldCheckIcon,
         keywords: ["block", "cold", "spam", "filter"],
       },
-    ],
-    [
-      emailAccountId,
-      provider,
-      showCleaner,
-      showMeetingBriefs,
-      showIntegrations,
-    ],
-  );
-}
-
-export function useCommandPaletteCommands() {
-  const router = useRouter();
-  const { emailAccountId } = useAccount();
-  const { data: rulesData, isLoading: rulesLoading } = useRules();
-  const { data: user, isLoading: userLoading } = useUser();
-  const navigationItems = useNavigationItems();
-
-  const navigationCommands = useMemo<Command[]>(
-    () =>
-      navigationItems.map((item, index) => ({
+    ];
+    const navigationCommands: Command[] = navigationItems.map(
+      (item, index) => ({
         id: `nav-${item.name.toLowerCase().replace(/\s+/g, "-")}`,
-        label: `Go to ${item.name}`,
+        label: item.label,
         icon: item.icon,
-        section: "navigation" as const,
+        section: "navigation",
         priority: index + 10,
-        keywords: [item.name.toLowerCase(), ...(item.keywords || [])],
+        keywords: [item.name.toLowerCase(), ...item.keywords],
         action: () => router.push(item.href),
-      })),
-    [navigationItems, router],
-  );
+      }),
+    );
 
-  const settingsCommands = useMemo<Command[]>(
-    () => [
-      {
-        id: "settings-general",
-        label: "Settings",
-        description: "General account settings",
-        icon: SettingsIcon,
-        section: "settings",
-        priority: 1,
-        keywords: ["settings", "preferences", "configuration"],
-        action: () => router.push("/settings"),
-      },
+    const settingsCommands: Command[] = [
       {
         id: "settings-assistant",
-        label: "Assistant Settings",
-        description: "Configure AI assistant behavior",
+        label: t`Assistant Settings`,
+        description: t`Configure AI assistant behavior`,
         icon: SparklesIcon,
         section: "settings",
         priority: 2,
@@ -161,8 +213,8 @@ export function useCommandPaletteCommands() {
       },
       {
         id: "settings-usage",
-        label: "Usage",
-        description: "View usage statistics",
+        label: t`Usage`,
+        description: t`View usage statistics`,
         icon: BarChartBigIcon,
         section: "settings",
         priority: 3,
@@ -171,8 +223,8 @@ export function useCommandPaletteCommands() {
       },
       {
         id: "settings-organization",
-        label: "Organization",
-        description: "Manage organization settings",
+        label: t`Organization`,
+        description: t`Manage organization settings`,
         icon: UsersIcon,
         section: "settings",
         priority: 4,
@@ -181,25 +233,20 @@ export function useCommandPaletteCommands() {
       },
       {
         id: "manage-accounts",
-        label: "Manage Accounts",
-        description: "Add or switch email accounts",
+        label: t`Manage Accounts`,
+        description: t`Add or switch email accounts`,
         icon: UserIcon,
         section: "settings",
         priority: 5,
         keywords: ["accounts", "email", "switch"],
         action: () => router.push("/accounts"),
       },
-    ],
-    [router, emailAccountId],
-  );
+    ];
 
-  const ruleCommands = useMemo<Command[]>(() => {
-    if (!rulesData) return [];
-
-    return rulesData.map((rule, index) => ({
+    const ruleCommands: Command[] = (rulesData ?? []).map((rule, index) => ({
       id: `rule-${rule.id}`,
       label: rule.name,
-      description: rule.instructions || "View rule",
+      description: rule.instructions || t`View rule`,
       icon: ScrollTextIcon,
       section: "rules" as const,
       priority: index + 1,
@@ -207,41 +254,30 @@ export function useCommandPaletteCommands() {
       action: () =>
         router.push(prefixPath(emailAccountId, `/assistant/rule/${rule.id}`)),
     }));
-  }, [rulesData, router, emailAccountId]);
 
-  const accountCommands = useMemo<Command[]>(() => {
-    if (!user?.emailAccounts) return [];
-
-    return user.emailAccounts
-      .filter((account) => account.id !== emailAccountId)
-      .map((account, index) => ({
-        id: `account-${account.id}`,
-        label: `Switch to ${account.email}`,
-        description: account.name || undefined,
-        icon: UserIcon,
-        section: "accounts" as const,
-        priority: index + 1,
-        keywords: ["switch", "account", account.email?.toLowerCase() || ""],
-        action: () => router.push(prefixPath(account.id, "/automation")),
-      }));
-  }, [user?.emailAccounts, router, emailAccountId]);
-
-  const allCommands = useMemo(
-    () => [
+    return [
       ...navigationCommands,
+      ...mailboxCommands,
+      ...generalSettingsCommands,
       ...settingsCommands,
       ...ruleCommands,
-      ...accountCommands,
-    ],
-    [navigationCommands, settingsCommands, ruleCommands, accountCommands],
-  );
+    ];
+  }, [
+    emailAccountId,
+    enabled,
+    provider,
+    openSettings,
+    router,
+    rulesData,
+    showCleaner,
+    showIntegrations,
+    showMeetingBriefs,
+    i18n,
+    t,
+  ]);
 
   return {
-    commands: allCommands,
-    isLoading: rulesLoading || userLoading,
-    navigationCommands,
-    settingsCommands,
-    ruleCommands,
-    accountCommands,
+    commands,
+    isLoading: enabled && rulesLoading,
   };
 }

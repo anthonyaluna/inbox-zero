@@ -1,51 +1,135 @@
-import { startTransition, useMemo, useState, useRef, useEffect } from "react";
+import { startTransition, useEffect, useMemo, useState } from "react";
+import {
+  BufferedMailHtmlFrame,
+  MailPlainTextBody,
+  buildMailHtmlDocument,
+  getMailHtmlDocumentKey,
+  shouldApplyDarkMailTheme,
+} from "@inboxzero/mail-ui/MailBody";
 import { useTheme } from "next-themes";
-import DOMPurify from "dompurify";
-import { env } from "@/env";
+import { useLingui } from "@lingui/react/macro";
+import { EllipsisIcon } from "lucide-react";
 import { decodeHtmlEntities } from "@/utils/gmail/decode";
-import { getImageProxyBaseUrl } from "@/utils/email/image-proxy-config";
+import {
+  getPreparedEmailHtml,
+  IMAGE_PROXY_BASE_URL,
+  IMAGE_PROXY_ORIGIN,
+  needsImageProxy,
+  prepareEmailImages,
+  sanitizeEmailHtml,
+} from "@/utils/email/prepare-html.client";
+import type { ParsedMessage } from "@/utils/types";
+import {
+  getInlineImageContentIds,
+  normalizeContentId,
+} from "@inboxzero/mail-ui/inline-images";
+import { linkifyPlainText } from "@inboxzero/mail-ui/linkify";
+import { splitEmailContent } from "@/utils/email/split-email-content.client";
+import {
+  fetchAttachment,
+  getAttachmentUrl,
+} from "@/utils/attachments/download";
+import { queueAttachmentDownload } from "@/utils/attachments/download-queue";
+import { getAttachmentImagePreview } from "@inboxzero/mail-ui/image-preview";
+import {
+  getLoadedInlineImages,
+  inlineImageCacheKey,
+  retainInlineImages,
+  storeLoadedInlineImage,
+  withLoadedInlineImages,
+} from "@/utils/email/inline-image-cache";
 
-const IMAGE_PROXY_BASE_URL = getImageProxyBaseUrl({
-  baseUrl: env.NEXT_PUBLIC_BASE_URL,
-  externalProxyBaseUrl: env.NEXT_PUBLIC_IMAGE_PROXY_BASE_URL,
-  useAppRoute: env.NEXT_PUBLIC_IMAGE_PROXY_USE_APP_ROUTE,
-});
-const IMAGE_PROXY_ORIGIN = IMAGE_PROXY_BASE_URL
-  ? new URL(IMAGE_PROXY_BASE_URL).origin
-  : null;
-const IMAGE_PROXY_ENABLED = Boolean(IMAGE_PROXY_BASE_URL);
-const IMAGE_PROXY_RENDER_ROUTE = "/api/email/render-html";
-const SANS_FONT_STACK = `ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
+const NO_INLINE_ATTACHMENTS: ParsedMessage["inline"] = [];
+const INLINE_IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 
-export function HtmlEmail({ html }: { html: string }) {
-  const sanitizedHtml = useMemo(() => sanitize(html), [html]);
+export function HtmlEmail({
+  html,
+  messageId,
+  emailAccountId,
+  inlineAttachments = NO_INLINE_ATTACHMENTS,
+  sendOperationId,
+  onReplyMessage,
+  onForwardMessage,
+  onNavigateMessage,
+  onFocusMessage,
+}: {
+  html: string;
+  messageId: string;
+  emailAccountId?: string;
+  inlineAttachments?: ParsedMessage["inline"];
+  sendOperationId?: string;
+  onReplyMessage?: (quote?: string) => void;
+  onForwardMessage?: () => void;
+  onNavigateMessage?: (direction: -1 | 1) => void;
+  onFocusMessage?: () => void;
+}) {
+  const { t } = useLingui();
+  const cacheKey = inlineImageCacheKey(
+    emailAccountId,
+    messageId,
+    sendOperationId,
+  );
+  const sanitizedHtml = useMemo(() => sanitizeEmailHtml(html), [html]);
+  // Message objects are rebuilt whenever the conversation republishes, so the
+  // effect keys on the attachments' identity rather than the array or its
+  // order. Re-running it would mint new object URLs and remount the frame
+  // without its images.
+  const inlineImageIds = useMemo(
+    () => serializeInlineImageIds(inlineAttachments),
+    [inlineAttachments],
+  );
   const [showReplies, setShowReplies] = useState(false);
-  const [renderHtml, setRenderHtml] = useState(() => sanitizedHtml);
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const { theme } = useTheme();
-  const isDarkMode = theme === "dark";
+  const [rendered, setRendered] = useState(() =>
+    getInitialRender({ messageId, cacheKey, sanitizedHtml }),
+  );
+  const renderHtml = rendered.html;
+  const { resolvedTheme } = useTheme();
+  const isDarkMode = resolvedTheme === "dark";
+
+  useEffect(() => retainInlineImages(cacheKey), [cacheKey]);
 
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    const initial = getInitialRender({ messageId, cacheKey, sanitizedHtml });
+    // A sent reply keeps its row when it syncs under a new id. Showing that
+    // id's html with its images held back would blank them in the message.
+    if (initial.images !== "pending") setRendered(initial);
+    const show = ({ html, remoteImagesAllowed }: PreparedImages) =>
+      startTransition(() =>
+        setRendered({
+          html: withLoadedInlineImages(cacheKey, html),
+          images: remoteImagesAllowed ? "allowed" : "blocked",
+        }),
+      );
 
-    setRenderHtml(sanitizedHtml);
-
-    if (!IMAGE_PROXY_ENABLED) {
-      return () => {
-        cancelled = true;
-        controller.abort();
-      };
-    }
-
-    rewriteHtmlWithProxy(sanitizedHtml, controller.signal).then(
-      (rewrittenHtml) => {
-        if (cancelled) return;
-        startTransition(() => setRenderHtml(rewrittenHtml));
+    const preparedHtml = prepareEmailImages({
+      messageId,
+      sourceHtml: sanitizedHtml,
+    });
+    // Inline images download separately so a slow attachment doesn't hold
+    // back the body.
+    preparedHtml.then((prepared) => {
+      if (!cancelled) show(prepared);
+    });
+    Promise.all([
+      preparedHtml,
+      loadInlineImageSources({
+        emailAccountId,
+        signal: controller.signal,
+        html: sanitizedHtml,
+        inlineImageIds,
+        messageId,
+        cacheKey,
+      }),
+    ]).then(
+      ([prepared, loadedNewImages]) => {
+        if (cancelled || !loadedNewImages) return;
+        show(prepared);
       },
       () => {
         if (cancelled) return;
-        startTransition(() => setRenderHtml(sanitizedHtml));
+        show({ html: sanitizedHtml, remoteImagesAllowed: false });
       },
     );
 
@@ -53,327 +137,218 @@ export function HtmlEmail({ html }: { html: string }) {
       cancelled = true;
       controller.abort();
     };
-  }, [sanitizedHtml]);
+  }, [cacheKey, emailAccountId, inlineImageIds, messageId, sanitizedHtml]);
 
-  const { mainContent, hasReplies } = useMemo(
-    () => getEmailContent(renderHtml),
+  const { mainContent, quotedContent, hasQuotedContent } = useMemo(
+    () => splitEmailContent(renderHtml),
     [renderHtml],
   );
-
-  const srcDoc = useMemo(
-    () =>
-      getIframeHtml(
-        showReplies ? renderHtml : mainContent,
-        isDarkMode,
-        IMAGE_PROXY_BASE_URL,
-        IMAGE_PROXY_ORIGIN,
-      ),
-    [renderHtml, mainContent, showReplies, isDarkMode],
+  // The proxied document replaces this one, so the key must change with it
+  // even when the proxy leaves the html as it was.
+  const imageModeKey = `${rendered.images}:`;
+  const applyDarkTheme = shouldApplyDarkMailTheme(mainContent, isDarkMode);
+  const applyQuotedDarkTheme = shouldApplyDarkMailTheme(
+    quotedContent,
+    isDarkMode,
   );
 
-  const iframeHeight = useIframeHeight(iframeRef);
+  const documentKey = useMemo(
+    () => getMailHtmlDocumentKey(imageModeKey + mainContent, applyDarkTheme),
+    [imageModeKey, mainContent, applyDarkTheme],
+  );
+  const srcDoc = useMemo(
+    () =>
+      buildMailHtmlDocument({
+        html: mainContent,
+        isDarkMode: applyDarkTheme,
+        imageProxyBaseUrl: IMAGE_PROXY_BASE_URL,
+        imageProxyOrigin: IMAGE_PROXY_ORIGIN,
+        documentKey,
+        allowRemoteImages: rendered.images === "allowed",
+        remoteImagesPending: rendered.images === "pending",
+      }),
+    [mainContent, applyDarkTheme, documentKey, rendered.images],
+  );
+
+  const quotedDocumentKey = useMemo(
+    () =>
+      getMailHtmlDocumentKey(
+        imageModeKey + quotedContent,
+        applyQuotedDarkTheme,
+      ),
+    [imageModeKey, quotedContent, applyQuotedDarkTheme],
+  );
+  const quotedSrcDoc = useMemo(
+    () =>
+      buildMailHtmlDocument({
+        html: quotedContent,
+        isDarkMode: applyQuotedDarkTheme,
+        imageProxyBaseUrl: IMAGE_PROXY_BASE_URL,
+        imageProxyOrigin: IMAGE_PROXY_ORIGIN,
+        documentKey: quotedDocumentKey,
+        allowRemoteImages: rendered.images === "allowed",
+        remoteImagesPending: rendered.images === "pending",
+      }),
+    [quotedContent, applyQuotedDarkTheme, quotedDocumentKey, rendered.images],
+  );
+  const frameStrings = {
+    preview: t`Email content preview`,
+    preparingPreview: t`Preparing email content preview`,
+  };
+  const callbacks = {
+    onForwardMessage,
+    onNavigateMessage,
+    onReplyMessage,
+    onFocusMessage,
+  };
 
   return (
     <div className="relative min-w-0 overflow-x-hidden">
-      <iframe
-        ref={iframeRef}
+      <BufferedMailHtmlFrame
         srcDoc={srcDoc}
-        className="min-h-0 w-full"
-        style={{ height: `${iframeHeight + 3}px` }}
-        title="Email content preview"
-        sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-        referrerPolicy="no-referrer"
+        documentKey={documentKey}
+        isDarkMode={applyDarkTheme}
+        callbacks={callbacks}
+        strings={frameStrings}
       />
-      {hasReplies && (
+      {hasQuotedContent && (
         <button
           type="button"
-          className="absolute bottom-0 left-0 text-muted-foreground hover:text-foreground"
+          aria-expanded={showReplies}
+          aria-label={
+            showReplies ? t`Hide quoted content` : t`Show quoted content`
+          }
+          className="mt-1 inline-flex h-5 items-center rounded-full bg-muted px-2 text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
           onClick={() => setShowReplies(!showReplies)}
         >
-          ...
+          <EllipsisIcon className="size-4" />
         </button>
+      )}
+      {hasQuotedContent && showReplies && (
+        <BufferedMailHtmlFrame
+          srcDoc={quotedSrcDoc}
+          documentKey={quotedDocumentKey}
+          isDarkMode={applyQuotedDarkTheme}
+          callbacks={callbacks}
+          strings={frameStrings}
+        />
       )}
     </div>
   );
 }
 
 export function PlainEmail({ text }: { text: string }) {
-  return (
-    <pre className="whitespace-pre-wrap text-foreground">
-      {decodeHtmlEntities(text)}
-    </pre>
+  const segments = useMemo(
+    () => linkifyPlainText(decodeHtmlEntities(text)),
+    [text],
   );
+
+  return <MailPlainTextBody segments={segments} />;
 }
 
-function getEmailContent(html: string) {
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const quoteContainer = doc.querySelector(".gmail_quote_container");
-
-  if (!quoteContainer) {
-    return { mainContent: html, hasReplies: false };
-  }
-
-  // Clone the document and remove the quote container
-  const mainDoc = doc.cloneNode(true) as Document;
-  const mainQuoteContainer = mainDoc.querySelector(".gmail_quote_container");
-  mainQuoteContainer?.remove();
-
+/**
+ * What to show before any preparation finishes. Html with remote images is
+ * shown straight away with those images held back; the proxied document then
+ * replaces it, so the reader never waits on the proxy to see the text.
+ */
+function getInitialRender({
+  messageId,
+  cacheKey,
+  sanitizedHtml,
+}: {
+  messageId: string;
+  cacheKey: string;
+  sanitizedHtml: string;
+}): { html: string; images: RemoteImageMode } {
+  // Html that needs no proxy loads remote images only when there is no proxy
+  // at all; with one, remote loads stay blocked in case the check missed one.
+  const images = IMAGE_PROXY_BASE_URL ? "blocked" : "allowed";
+  if (!needsImageProxy(sanitizedHtml))
+    return { html: withLoadedInlineImages(cacheKey, sanitizedHtml), images };
+  const preparedHtml = getPreparedEmailHtml({
+    messageId,
+    sourceHtml: sanitizedHtml,
+  });
+  if (preparedHtml === undefined)
+    return {
+      html: withLoadedInlineImages(cacheKey, sanitizedHtml),
+      images: "pending",
+    };
   return {
-    mainContent: mainDoc.body.innerHTML,
-    hasReplies: true,
+    html: withLoadedInlineImages(cacheKey, preparedHtml),
+    images: "allowed",
   };
 }
 
-function getIframeHtml(
-  html: string,
-  isDarkMode: boolean,
-  imageProxyBaseUrl: string | null,
-  imageProxyOrigin: string | null,
-) {
-  // Count style attributes safely
-  const styleAttributeCount = (html.match(/style=/g) || []).length;
+type RemoteImageMode = "allowed" | "blocked" | "pending";
+type PreparedImages = Awaited<ReturnType<typeof prepareEmailImages>>;
 
-  // Check for heavy styling that would indicate a rich HTML email
-  const hasHeavyStyling =
-    html.includes("bgcolor") ||
-    html.includes("background") ||
-    html.includes("<style") ||
-    // Look for multiple style attributes or font styling
-    styleAttributeCount > 1 ||
-    html.includes("font-family") ||
-    html.includes("font-size");
+async function loadInlineImageSources({
+  emailAccountId,
+  signal,
+  html,
+  inlineImageIds,
+  messageId,
+  cacheKey,
+}: {
+  emailAccountId: string | undefined;
+  signal: AbortSignal;
+  html: string;
+  inlineImageIds: string;
+  messageId: string;
+  cacheKey: string;
+}): Promise<boolean> {
+  const attachmentIdByContentId = new Map<string, string>(
+    JSON.parse(inlineImageIds),
+  );
+  if (!emailAccountId || !attachmentIdByContentId.size) return false;
+  const loadedSources = getLoadedInlineImages(cacheKey);
 
-  // Check for basic text styling that shouldn't prevent dark mode
-  const hasMinimalStyling =
-    !hasHeavyStyling &&
-    (html.includes("color:") ||
-      html.includes("text-decoration") ||
-      // Single style attribute is ok (probably just a link)
-      styleAttributeCount === 1);
+  const loaded = await Promise.all(
+    getInlineImageContentIds(html).map(async (contentId) => {
+      const attachmentId = attachmentIdByContentId.get(contentId);
+      if (!attachmentId || loadedSources?.[contentId]) return false;
 
-  const defaultFontStyles = hasHeavyStyling
-    ? `
-    <style>
-      :root {
-        color-scheme: light;
-        background-color: white;
-      }
-      body {
-        background-color: white;
-        font-family: ${SANS_FONT_STACK};
-      }
-      table { max-width: 100% !important; overflow-x: auto; }
-      img { max-width: 100% !important; height: auto; }
-    </style>
-  `
-    : `
-    <style>
-      :root {
-        color-scheme: light;
-        --foreground: 222.2 47.4% 11.2%;
-        --muted-foreground: 215.4 16.3% 46.9%;
-        --background: 0 0% 100%;
-      }
-
-      .dark {
-        color-scheme: dark;
-        --foreground: 0 0% 98%;
-        --muted-foreground: 240 5% 64.9%;
-        --background: 240 10% 3.9%;
-      }
-
-      /* Contain wide content within the pane */
-      table { max-width: 100% !important; overflow-x: auto; }
-      img { max-width: 100% !important; height: auto; }
-
-      /* Base styles - apply our font as a baseline; inline styles on inner elements still win */
-      body {
-        font-family: ${SANS_FONT_STACK};
-      }
-      body:not([style]):not([bgcolor]) {
-        margin: 0;
-        color: hsl(var(--foreground));
-        background-color: hsl(var(--background));
-      }
-
-      /* Only style unstyled blockquotes and quoted text */
-      blockquote:not([style]), .gmail_quote:not([style]) {
-        color: hsl(var(--muted-foreground));
-        border-left: 3px solid hsl(var(--muted-foreground) / 0.2);
-        margin: 0;
-        padding-left: 1rem;
-      }
-
-      /* Style links - allow minimal styling to persist */
-      a {
-        color: ${hasMinimalStyling ? "inherit" : "hsl(var(--foreground))"};
-        text-decoration: underline;
-      }
-
-      /* Only style unstyled quoted text */
-      .gmail_quote:not([style]), .gmail_quote:not([style]) * {
-        color: hsl(var(--muted-foreground));
-      }
-
-      /* Preserve colors for minimally styled elements */
-      ${
-        hasMinimalStyling
-          ? `
-      [style*="color"] {
-        color: inherit !important;
-      }
-      `
-          : ""
-      }
-    </style>
-  `;
-
-  // The server can fail closed to the original HTML when proxy signing is unavailable,
-  // so only lock CSP to the proxy after the rendered markup actually points at it.
-  const imageSourceDirective =
-    imageProxyBaseUrl && imageProxyOrigin && html.includes(imageProxyBaseUrl)
-      ? imageProxyOrigin
-      : "https:";
-
-  const securityHeaders = `
-    <meta http-equiv="Content-Security-Policy" content="
-      default-src 'none';
-      style-src 'unsafe-inline';
-      img-src data: ${imageSourceDirective};
-      font-src 'none';
-      media-src 'none';
-      connect-src 'none';
-      manifest-src 'none';
-      prefetch-src 'none';
-      worker-src 'none';
-      child-src 'none';
-      script-src 'none';
-      frame-src 'none';
-      object-src 'none';
-      base-uri 'none';
-      form-action 'none';
-    ">
-    <meta http-equiv="X-Content-Type-Options" content="nosniff">
-  `;
-
-  const headContent = `${securityHeaders}${defaultFontStyles}<base target="_blank" rel="noopener noreferrer">`;
-
-  function wrapWithProperStructure(content: string) {
-    if (content.indexOf("<html") === -1) {
-      return `
-        <html>
-          <head>${headContent}</head>
-          <body>${content}</body>
-        </html>`;
-    }
-
-    if (content.indexOf("<head") === -1) {
-      return content.replace(
-        /<html([^>]*)>/i,
-        `<html$1><head>${headContent}</head>`,
-      );
-    }
-
-    return content.replace(/<head([^>]*)>/i, `<head$1>${headContent}`);
-  }
-
-  const htmlWithHead = wrapWithProperStructure(html);
-  return addDarkModeClass(htmlWithHead, isDarkMode);
-}
-
-const sanitize = (html: string) =>
-  DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
-
-async function rewriteHtmlWithProxy(html: string, signal: AbortSignal) {
-  const response = await fetch(IMAGE_PROXY_RENDER_ROUTE, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ html }),
-    signal,
-  });
-
-  if (!response.ok) return html;
-
-  const data = await response.json();
-  return typeof data?.html === "string" ? data.html : html;
-}
-
-function addDarkModeClass(html: string, isDarkMode: boolean) {
-  try {
-    const darkClass = isDarkMode ? "dark" : "";
-
-    // Handle empty or invalid HTML
-    if (!html || typeof html !== "string") {
-      return `<body class="${darkClass}"></body>`;
-    }
-
-    if (html.indexOf("<body") === -1) {
-      return `<body class="${darkClass}">${html}</body>`;
-    }
-
-    return html.replace(/<body([^>]*)>/i, (match, attributes = "") => {
       try {
-        const existingClass = attributes.match(/class=["']([^"']*)["']/);
-        if (existingClass) {
-          const combinedClass =
-            `${existingClass[1].trim()} ${darkClass}`.trim();
-          return match.replace(
-            /class=["']([^"']*)["']/i,
-            `class="${combinedClass}"`,
-          );
-        }
-        return `<body${attributes} class="${darkClass}">`;
+        // Body images are content the user opened, so they skip the
+        // speculative attachment-preview budget.
+        const blob = await queueAttachmentDownload({
+          priority: "requested",
+          signal,
+          download: (transferSignal) =>
+            fetchAttachment({
+              url: getAttachmentUrl({
+                accountId: emailAccountId,
+                messageId,
+                attachmentId,
+              }),
+              emailAccountId,
+              maxBytes: INLINE_IMAGE_MAX_BYTES,
+              signal: transferSignal,
+            }),
+        }).then(getAttachmentImagePreview);
+        if (!blob || signal.aborted) return false;
+        storeLoadedInlineImage({
+          messageId: cacheKey,
+          contentId,
+          objectUrl: URL.createObjectURL(blob),
+        });
+        return true;
       } catch {
-        // If regex matching fails, just add the class
-        return `<body${attributes} class="${darkClass}">`;
+        return false;
       }
-    });
-  } catch {
-    // If all else fails, return a safe fallback
-    return `<body class="${isDarkMode ? "dark" : ""}"></body>`;
-  }
+    }),
+  );
+
+  return loaded.some(Boolean);
 }
 
-function useIframeHeight(iframeRef: React.RefObject<HTMLIFrameElement | null>) {
-  const [height, setHeight] = useState(0);
-
-  useEffect(() => {
-    let attempts = 0;
-    const maxAttempts = 5;
-    const initialDelay = 100;
-
-    const updateHeight = () => {
-      try {
-        if (iframeRef.current?.contentWindow) {
-          const newHeight =
-            iframeRef.current.contentWindow.document.documentElement
-              ?.scrollHeight;
-          if (newHeight) {
-            setHeight(newHeight);
-            return true;
-          }
-        }
-      } catch (error) {
-        console.error("Failed to get iframe height:", error);
-      }
-      return false;
-    };
-
-    const attemptUpdate = () => {
-      if (attempts >= maxAttempts) return;
-
-      const success = updateHeight();
-      if (!success) {
-        attempts++;
-        setTimeout(attemptUpdate, initialDelay * 2 ** attempts);
-      }
-    };
-
-    const initialTimeoutId = setTimeout(attemptUpdate, initialDelay);
-    return () => clearTimeout(initialTimeoutId);
-  }, [iframeRef?.current?.contentWindow]);
-
-  return height;
+function serializeInlineImageIds(inlineAttachments: ParsedMessage["inline"]) {
+  const entries: [contentId: string, attachmentId: string][] = [];
+  for (const attachment of inlineAttachments) {
+    const contentId = normalizeContentId(attachment.headers["content-id"]);
+    if (contentId && attachment.attachmentId)
+      entries.push([contentId, attachment.attachmentId]);
+  }
+  return JSON.stringify(entries.sort(([a], [b]) => a.localeCompare(b)));
 }

@@ -1,10 +1,12 @@
 "use client";
 
+import { msg, plural } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import type { GetIntegrationsResponse } from "@/app/api/mcp/integrations/route";
-import type { GetMcpAuthUrlResponse } from "@/app/api/mcp/[integration]/auth-url/route";
 import { Toggle } from "@/components/Toggle";
 import { MutedText, TypographyP } from "@/components/Typography";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { TableRow, TableCell } from "@/components/ui/table";
 import {
@@ -13,21 +15,24 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ChevronDown, ChevronRight, MoreVertical } from "lucide-react";
+import { MoreVertical } from "lucide-react";
 import clsx from "clsx";
 import { toastError, toastSuccess } from "@/components/Toast";
 import { DomainIcon } from "@/components/charts/DomainIcon";
 import {
   disconnectMcpConnectionAction,
+  removeCustomMcpServerAction,
+  testMcpConnectionAction,
   toggleMcpConnectionAction,
   toggleMcpToolAction,
 } from "@/utils/actions/mcp";
 import { useAccount } from "@/providers/EmailAccountProvider";
-import { fetchWithAccount } from "@/utils/fetch";
 import { RequestAccessDialog } from "./RequestAccessDialog";
+import { startMcpOAuth } from "./startMcpOAuth";
+import { INTEGRATION_DESCRIPTION_MESSAGES } from "./integration-messages";
 import { truncate } from "@/utils/string";
 import { useProductAnalytics } from "@/hooks/useProductAnalytics";
-import { redirectToSafeUrl } from "@/utils/redirect";
+import { getActionErrorMessage } from "@/utils/error";
 
 interface IntegrationRowProps {
   integration: GetIntegrationsResponse["integrations"][number];
@@ -38,20 +43,34 @@ export function IntegrationRow({
   integration,
   onConnectionChange,
 }: IntegrationRowProps) {
+  const { t, i18n } = useLingui();
   const { emailAccountId } = useAccount();
   const analytics = useProductAnalytics("integrations");
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [expandedTools, setExpandedTools] = useState(false);
 
+  const isCustom = integration.isCustom;
   const conn = integration.connection;
 
   const connected = !!conn;
   const isActive = conn?.isActive || false;
-  const toolsCount = conn?.tools?.filter((t) => t.isEnabled).length || 0;
+  const toolsCount = conn?.tools?.filter((tool) => tool.isEnabled).length || 0;
   const totalTools = conn?.tools?.length || 0;
   const connectionId = conn?.id;
   const tools = conn?.tools || [];
+  const descriptionMessage = isCustom
+    ? undefined
+    : INTEGRATION_DESCRIPTION_MESSAGES[integration.name];
+  const manageToolsLabel = t`${plural(toolsCount, {
+    one: `Manage tools (# of ${totalTools} on)`,
+    other: `Manage tools (# of ${totalTools} on)`,
+  })}`;
+  const description = descriptionMessage
+    ? i18n._(descriptionMessage)
+    : integration.description;
 
   const handleConnect = async () => {
     analytics.captureAction("integration_connect_started", {
@@ -65,8 +84,8 @@ export function IntegrationRow({
         reason: "unsupported_auth_type",
       });
       toastError({
-        title: "Error connecting to integration",
-        description: "API token connections are not supported yet",
+        title: t`Error connecting to integration`,
+        description: t`API token connections are not supported yet`,
       });
       return;
     }
@@ -74,38 +93,40 @@ export function IntegrationRow({
     setConnecting(true);
 
     try {
-      const response = await fetchWithAccount({
-        url: `/api/mcp/${integration.name}/auth-url`,
+      await startMcpOAuth({
+        integrationName: integration.name,
         emailAccountId,
       });
-
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          typeof body?.error === "string" ? body.error : undefined,
-        );
-      }
-
-      const data: GetMcpAuthUrlResponse = await response.json();
-      redirectToSafeUrl(data.url, { allowExternal: true });
     } catch (error) {
       analytics.captureAction("integration_connect_failed", {
         integration: integration.name,
         reason: "auth_url_error",
+        error_message:
+          error instanceof Error && error.message ? error.message : undefined,
       });
       console.error(
         `Failed to initiate ${integration.name} connection:`,
         error,
       );
       toastError({
-        title: `Error connecting to ${integration.displayName}`,
+        title: t`Error connecting to ${integration.displayName}`,
         description:
           error instanceof Error && error.message
             ? error.message
-            : "Please try again or contact support if the issue persists.",
+            : t`Please try again or contact support if the issue persists.`,
       });
       setConnecting(false);
     }
+  };
+
+  const handleToggleToolsExpanded = () => {
+    analytics.captureAction("integration_tools_expanded", {
+      integration: integration.name,
+      expanded: !expandedTools,
+      enabled_tool_count: toolsCount,
+      total_tool_count: totalTools,
+    });
+    setExpandedTools(!expandedTools);
   };
 
   const handleTogglePause = async () => {
@@ -125,19 +146,21 @@ export function IntegrationRow({
 
       if (result?.serverError) {
         toastError({
-          title: "Error updating integration",
+          title: t`Error updating integration`,
           description: result.serverError,
         });
       } else {
         toastSuccess({
-          description: `${integration.displayName} ${nextActive ? "resumed" : "paused"}`,
+          description: nextActive
+            ? t`${integration.displayName} resumed`
+            : t`${integration.displayName} paused`,
         });
         onConnectionChange();
       }
     } catch (error) {
       toastError({
-        title: "Error updating integration",
-        description: error instanceof Error ? error.message : "Unknown error",
+        title: t`Error updating integration`,
+        description: error instanceof Error ? error.message : t`Unknown error`,
       });
     }
   };
@@ -156,31 +179,62 @@ export function IntegrationRow({
 
       if (result?.serverError) {
         toastError({
-          title: "Error toggling tool",
+          title: t`Error toggling tool`,
           description: result.serverError,
         });
       } else {
-        toastSuccess({ description: "Tool updated" });
+        toastSuccess({ description: t`Tool updated` });
         onConnectionChange();
       }
     } catch (error) {
       toastError({
-        title: "Error toggling tool",
-        description: error instanceof Error ? error.message : "Unknown error",
+        title: t`Error toggling tool`,
+        description: error instanceof Error ? error.message : t`Unknown error`,
       });
     }
   };
 
-  const handleDisconnect = async () => {
-    if (
-      !confirm(
-        "Are you sure you want to disconnect this integration? This will remove all associated tools.",
-      )
-    ) {
-      return;
-    }
-
+  const handleTestConnection = async () => {
     if (!connectionId) return;
+
+    setTesting(true);
+
+    try {
+      const result = await testMcpConnectionAction(emailAccountId, {
+        connectionId,
+      });
+
+      if (result?.data) {
+        const { toolsCount } = result.data;
+        toastSuccess({
+          description: t`Connected. ${plural(toolsCount, { one: "# tool available.", other: "# tools available." })}`,
+        });
+      } else {
+        toastError({
+          title: t`Could not connect to ${integration.displayName}`,
+          description: getActionErrorMessage(result),
+        });
+      }
+      onConnectionChange();
+    } catch (error) {
+      toastError({
+        title: t`Could not connect to ${integration.displayName}`,
+        description: error instanceof Error ? error.message : t`Unknown error`,
+      });
+    } finally {
+      setTesting(false);
+      setMenuOpen(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    const confirmMessage = isCustom
+      ? t`Are you sure you want to remove this server? This permanently deletes its connection, credentials, and tools.`
+      : t`Are you sure you want to disconnect this integration? This will remove all associated tools.`;
+
+    if (!confirm(confirmMessage)) return;
+
+    if (!isCustom && !connectionId) return;
 
     analytics.captureAction("integration_disconnect_started", {
       integration: integration.name,
@@ -188,13 +242,17 @@ export function IntegrationRow({
     setDisconnecting(true);
 
     try {
-      const result = await disconnectMcpConnectionAction(emailAccountId, {
-        connectionId,
-      });
+      const result = isCustom
+        ? await removeCustomMcpServerAction(emailAccountId, {
+            name: integration.name,
+          })
+        : await disconnectMcpConnectionAction(emailAccountId, {
+            connectionId: connectionId!,
+          });
 
       if (result?.serverError) {
         toastError({
-          title: "Error disconnecting",
+          title: t`Error disconnecting`,
           description: result.serverError,
         });
       } else {
@@ -202,15 +260,17 @@ export function IntegrationRow({
           integration: integration.name,
         });
         toastSuccess({
-          title: "Disconnected successfully",
-          description: `Disconnected from ${integration.displayName}`,
+          title: isCustom ? t`Server removed` : t`Disconnected successfully`,
+          description: isCustom
+            ? t`Removed ${integration.displayName}`
+            : t`Disconnected from ${integration.displayName}`,
         });
         onConnectionChange();
       }
     } catch (error) {
       toastError({
-        title: "Error disconnecting",
-        description: error instanceof Error ? error.message : "Unknown error",
+        title: t`Error disconnecting`,
+        description: error instanceof Error ? error.message : t`Unknown error`,
       });
     } finally {
       setDisconnecting(false);
@@ -220,23 +280,41 @@ export function IntegrationRow({
   return (
     <>
       <TableRow>
-        <TableCell>
+        <TableCell className="w-full">
           <div className="flex items-center gap-3">
             <DomainIcon domain={integration.url} size={32} />
-            <span>{integration.displayName}</span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span>{integration.shortName || integration.displayName}</span>
+                {integration.comingSoon && (
+                  <Badge variant="secondary">
+                    <Trans>Coming soon</Trans>
+                  </Badge>
+                )}
+                {isCustom && (
+                  <Badge variant="secondary">
+                    <Trans>Custom</Trans>
+                  </Badge>
+                )}
+              </div>
+              {description && <MutedText>{description}</MutedText>}
+            </div>
           </div>
         </TableCell>
-        <TableCell>
+        <TableCell className="whitespace-nowrap">
           {integration.comingSoon ? (
             <RequestAccessDialog integrationName={integration.displayName} />
-          ) : integration.authType === "oauth" ||
-            integration.authType === "api-token" ? (
+          ) : connected || integration.authType !== "none" ? (
             <div className="flex items-center gap-2">
               {connected ? (
                 isActive ? (
-                  <span className="text-green-600 text-sm">✓ Connected</span>
+                  <span className="text-green-600 text-sm">
+                    <Trans>✓ Connected</Trans>
+                  </span>
                 ) : (
-                  <span className="text-muted-foreground text-sm">Paused</span>
+                  <span className="text-muted-foreground text-sm">
+                    <Trans>Paused</Trans>
+                  </span>
                 )
               ) : (
                 <Button
@@ -246,90 +324,69 @@ export function IntegrationRow({
                   disabled={connecting}
                 >
                   {connecting
-                    ? "Connecting..."
+                    ? t`Connecting...`
                     : integration.authType === "api-token"
-                      ? "Connect with API Key"
-                      : "Connect"}
+                      ? t`Connect with API Key`
+                      : t`Connect`}
                 </Button>
               )}
             </div>
           ) : (
             <TypographyP className="text-sm text-gray-500">
-              No Auth Required
+              <Trans>No Auth Required</Trans>
             </TypographyP>
           )}
         </TableCell>
-        <TableCell className="hidden sm:table-cell">
-          {integration.comingSoon ? (
-            <span className="text-gray-400 text-sm">Coming Soon</span>
-          ) : connected && tools.length > 0 ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="flex items-center gap-1"
-              onClick={() => {
-                analytics.captureAction("integration_tools_expanded", {
-                  integration: integration.name,
-                  expanded: !expandedTools,
-                  enabled_tool_count: toolsCount,
-                  total_tool_count: totalTools,
-                });
-                setExpandedTools(!expandedTools);
-              }}
-            >
-              {expandedTools ? (
-                <ChevronDown className="h-4 w-4" />
-              ) : (
-                <ChevronRight className="h-4 w-4" />
-              )}
-              {toolsCount}/{totalTools} tools
-            </Button>
-          ) : (
-            <span className="text-gray-400 text-sm">No tools</span>
-          )}
-        </TableCell>
         <TableCell>
-          {connected && !integration.comingSoon && (
-            <DropdownMenu>
+          {(connected || isCustom) && !integration.comingSoon && (
+            <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
-                  size="sm"
-                  className="h-8 w-8 p-0"
-                  aria-label="Integration actions"
+                  size="iconSm"
+                  aria-label={t`Integration actions`}
                 >
                   <MoreVertical className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {tools.length > 0 && (
-                  <DropdownMenuItem
-                    onClick={() => {
-                      analytics.captureAction("integration_tools_expanded", {
-                        integration: integration.name,
-                        expanded: !expandedTools,
-                        enabled_tool_count: toolsCount,
-                        total_tool_count: totalTools,
-                      });
-                      setExpandedTools(!expandedTools);
-                    }}
-                    className="sm:hidden"
-                  >
-                    {expandedTools ? "Hide tools" : "Manage tools"}
-                  </DropdownMenuItem>
+                {connected && (
+                  <>
+                    {tools.length > 0 && (
+                      <DropdownMenuItem onClick={handleToggleToolsExpanded}>
+                        {expandedTools ? t`Hide tools` : manageToolsLabel}
+                      </DropdownMenuItem>
+                    )}
+                    {isActive && (
+                      <DropdownMenuItem
+                        onSelect={(event) => {
+                          event.preventDefault();
+                          handleTestConnection();
+                        }}
+                        disabled={testing}
+                      >
+                        {testing ? t`Testing...` : t`Test connection`}
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuItem onClick={handleTogglePause}>
+                      {isActive ? t`Pause` : t`Resume`}
+                    </DropdownMenuItem>
+                    {integration.authType === "oauth" && (
+                      <DropdownMenuItem
+                        onClick={handleConnect}
+                        disabled={connecting}
+                      >
+                        {connecting ? t`Reconnecting...` : t`Reconnect`}
+                      </DropdownMenuItem>
+                    )}
+                  </>
                 )}
-                <DropdownMenuItem onClick={handleTogglePause}>
-                  {isActive ? "Pause" : "Resume"}
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={handleConnect} disabled={connecting}>
-                  {connecting ? "Reconnecting..." : "Reconnect"}
-                </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={handleDisconnect}
                   disabled={disconnecting}
                   className="text-red-600"
                 >
-                  {disconnecting ? "Disconnecting..." : "Disconnect"}
+                  {i18n._(getDisconnectLabel({ isCustom, disconnecting }))}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -344,6 +401,17 @@ export function IntegrationRow({
   );
 }
 
+function getDisconnectLabel({
+  isCustom,
+  disconnecting,
+}: {
+  isCustom: boolean;
+  disconnecting: boolean;
+}) {
+  if (isCustom) return disconnecting ? msg`Removing...` : msg`Remove`;
+  return disconnecting ? msg`Disconnecting...` : msg`Disconnect`;
+}
+
 interface ToolsListProps {
   onToggleTool: (toolId: string, isEnabled: boolean) => void;
   tools: NonNullable<
@@ -356,7 +424,7 @@ function ToolsList({ tools, onToggleTool }: ToolsListProps) {
 
   return (
     <TableRow>
-      <TableCell colSpan={4} className="bg-muted/50">
+      <TableCell colSpan={3} className="bg-muted/50">
         <div className="space-y-3">
           {sortedTools.map((tool) => (
             <div

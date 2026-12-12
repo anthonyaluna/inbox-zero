@@ -21,6 +21,17 @@ describe("syncMcpTools", () => {
     prisma.$transaction.mockResolvedValue([]);
   });
 
+  function mockCustomIntegration() {
+    prisma.mcpIntegration.findFirst.mockResolvedValue({
+      name: "custom_abc",
+      displayName: "My knowledge base",
+      serverUrl: "https://mcp.example.com/mcp",
+      authType: "API_TOKEN",
+    } as unknown as Awaited<
+      ReturnType<typeof prisma.mcpIntegration.findFirst>
+    >);
+  }
+
   function mockConnection(
     existingTools: { name: string; isEnabled: boolean }[],
     integrationName = "notion",
@@ -49,11 +60,12 @@ describe("syncMcpTools", () => {
     });
   });
 
-  it("filters write tools using readOnlyHint, falling back to the name heuristic", async () => {
+  it("only syncs Pipedream tools that both declare and look read-only", async () => {
     mockConnection([], "pipedream");
     mockListMcpTools.mockResolvedValue([
       { name: "slack_v2-list-channels" },
-      { name: "slack_v2-send-message" },
+      { name: "slack_v2-list-users", readOnlyHint: true },
+      { name: "slack_v2-send-message", readOnlyHint: true },
       { name: "custom_read_tool", readOnlyHint: true },
       { name: "app-list-archived-items", readOnlyHint: false },
     ]);
@@ -63,11 +75,28 @@ describe("syncMcpTools", () => {
     expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
       data: [
         expect.objectContaining({
-          name: "slack_v2-list-channels",
-          isEnabled: true,
+          name: "slack_v2-list-users",
+          isEnabled: false,
         }),
+      ],
+    });
+  });
+
+  it("preserves explicitly enabled Pipedream tools during resync", async () => {
+    mockConnection(
+      [{ name: "slack_v2-list-users", isEnabled: true }],
+      "pipedream",
+    );
+    mockListMcpTools.mockResolvedValue([
+      { name: "slack_v2-list-users", readOnlyHint: true },
+    ]);
+
+    await syncMcpTools("pipedream", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: [
         expect.objectContaining({
-          name: "custom_read_tool",
+          name: "slack_v2-list-users",
           isEnabled: true,
         }),
       ],
@@ -78,6 +107,136 @@ describe("syncMcpTools", () => {
     await expect(
       syncMcpTools("unknown-integration", "email-account-1", logger),
     ).rejects.toThrow("Unknown integration");
+  });
+
+  it("syncs configured write tools with isWrite and no read tools for todoist", async () => {
+    mockConnection([], "todoist");
+    mockListMcpTools.mockResolvedValue([
+      { name: "add-tasks", description: "add tasks" },
+      { name: "find-tasks", description: "find tasks" },
+      { name: "find-projects", description: "find projects" },
+    ]);
+
+    await syncMcpTools("todoist", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          name: "add-tasks",
+          isWrite: true,
+          isEnabled: true,
+        }),
+      ],
+    });
+  });
+
+  it("only enables custom server tools the server annotates as read-only", async () => {
+    mockCustomIntegration();
+    mockConnection([], "custom_abc");
+    mockListMcpTools.mockResolvedValue([
+      { name: "search_docs", readOnlyHint: true },
+      { name: "delete_doc", readOnlyHint: false },
+      { name: "unannotated_tool" },
+    ]);
+
+    await syncMcpTools("custom_abc", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({ name: "search_docs", isEnabled: true }),
+        expect.objectContaining({ name: "delete_doc", isEnabled: false }),
+        expect.objectContaining({ name: "unannotated_tool", isEnabled: false }),
+      ],
+    });
+  });
+
+  it("never stores custom server tools as write tools", async () => {
+    mockCustomIntegration();
+    mockConnection([], "custom_abc");
+    mockListMcpTools.mockResolvedValue([
+      { name: "add-tasks", readOnlyHint: false },
+    ]);
+
+    await syncMcpTools("custom_abc", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ name: "add-tasks", isWrite: false })],
+    });
+  });
+
+  it("keeps the read-only custom tools when the cap drops the rest", async () => {
+    mockCustomIntegration();
+    mockConnection([], "custom_abc");
+    mockListMcpTools.mockResolvedValue([
+      ...Array.from({ length: 60 }, (_, index) => ({
+        name: `write_${index}`,
+        readOnlyHint: false,
+      })),
+      { name: "search_docs", readOnlyHint: true },
+    ]);
+
+    await syncMcpTools("custom_abc", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: expect.arrayContaining([
+        expect.objectContaining({ name: "search_docs", isEnabled: true }),
+      ]),
+    });
+  });
+
+  it("caps how many custom server tools it stores and truncates descriptions", async () => {
+    mockCustomIntegration();
+    mockConnection([], "custom_abc");
+    mockListMcpTools.mockResolvedValue(
+      Array.from({ length: 60 }, (_, index) => ({
+        name: `tool_${index}`,
+        description: "x".repeat(2000),
+        readOnlyHint: true,
+      })),
+    );
+
+    const result = await syncMcpTools("custom_abc", "email-account-1", logger);
+
+    expect(result.toolsCount).toBe(50);
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: expect.arrayContaining([
+        expect.objectContaining({
+          name: "tool_0",
+          description: "x".repeat(1000),
+        }),
+      ]),
+    });
+  });
+
+  it("skips custom server tools whose names model providers reject", async () => {
+    mockCustomIntegration();
+    mockConnection([], "custom_abc");
+    mockListMcpTools.mockResolvedValue([
+      { name: "search_docs", readOnlyHint: true },
+      { name: "docs.fetch", readOnlyHint: true },
+      { name: "x".repeat(65), readOnlyHint: true },
+    ]);
+
+    await syncMcpTools("custom_abc", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ name: "search_docs" })],
+    });
+  });
+
+  it("keeps read tools isWrite false", async () => {
+    mockConnection([]);
+    mockListMcpTools.mockResolvedValue([
+      { name: "notion-search", description: "search" },
+    ]);
+
+    await syncMcpTools("notion", "email-account-1", logger);
+
+    expect(prisma.mcpTool.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({ name: "notion-search", isWrite: false }),
+      ],
+    });
   });
 });
 

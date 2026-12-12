@@ -72,6 +72,7 @@ describe("public booking", () => {
       locationValue: "https://video.example.com/private-meeting",
       emailAccount: {
         name: "Host User",
+        image: "https://example.com/host-avatar.jpg",
       },
     });
 
@@ -85,6 +86,7 @@ describe("public booking", () => {
       locationType: BookingLinkLocationType.CUSTOM,
       locationValue: null,
       hostName: "Host User",
+      hostImage: "https://example.com/host-avatar.jpg",
     });
     expect(result).not.toHaveProperty("hostEmail");
     expect(result.locationValue).toBeNull();
@@ -103,6 +105,41 @@ describe("public booking", () => {
     ).resolves.toEqual([]);
 
     expect(getUnifiedCalendarAvailability).toHaveBeenCalled();
+  });
+
+  it("checks the host's calendars for the exact requested range", async () => {
+    prisma.booking.findMany.mockResolvedValue([]);
+    const start = new Date("2026-11-03T01:00:00.000Z");
+    const end = new Date("2026-11-03T01:30:00.000Z");
+
+    await getPublicAvailability({ slug: "intro", start, end, logger });
+
+    // A whole-day window built from the UTC date can miss the host's local
+    // day entirely, so a busy slot would be offered and booked.
+    expect(getUnifiedCalendarAvailability).toHaveBeenCalledWith(
+      expect.objectContaining({
+        startDate: start,
+        endDate: end,
+        exactRange: true,
+      }),
+    );
+  });
+
+  it("interprets availability windows in the host account timezone", async () => {
+    mockBookingLinkConfig({ timezone: "America/New_York" });
+    prisma.booking.findMany.mockResolvedValue([]);
+
+    const slots = await getPublicAvailability({
+      slug: "intro",
+      start: new Date("2026-05-04T00:00:00.000Z"),
+      end: new Date("2026-05-05T00:00:00.000Z"),
+      logger,
+    });
+
+    expect(slots.map((slot) => slot.startTime)).toEqual([
+      "2026-05-04T13:00:00.000Z",
+      "2026-05-04T13:30:00.000Z",
+    ]);
   });
 
   it("returns no availability when calendar availability fails", async () => {
@@ -514,7 +551,10 @@ describe("public booking", () => {
     });
     expect(prisma.booking.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: "booking-id", status: BookingStatus.CONFIRMED },
+        where: expect.objectContaining({
+          id: "booking-id",
+          status: BookingStatus.CONFIRMED,
+        }),
         data: {
           status: BookingStatus.CANCELED,
           cancellationReason: "No longer needed",
@@ -563,7 +603,10 @@ describe("public booking", () => {
     expect(cancelCalendarEvent).toHaveBeenCalled();
     expect(prisma.booking.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: "booking-id", status: BookingStatus.CONFIRMED },
+        where: expect.objectContaining({
+          id: "booking-id",
+          status: BookingStatus.CONFIRMED,
+        }),
         data: expect.objectContaining({ status: BookingStatus.CANCELED }),
       }),
     );
@@ -590,7 +633,7 @@ describe("public booking", () => {
         token: "cancel-token",
         logger,
       }),
-    ).rejects.toThrow("Booking is already canceled");
+    ).rejects.toThrow("Booking changed. Refresh and try again.");
 
     expect(cancelCalendarEvent).not.toHaveBeenCalled();
     expect(sendBookingCancellationEmails).not.toHaveBeenCalled();
@@ -687,15 +730,24 @@ describe("public booking", () => {
 
     expect(prisma.booking.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: {
+        where: expect.objectContaining({
           id: "booking-id",
           status: BookingStatus.CONFIRMED,
           startTime: new Date("2026-05-04T09:00:00.000Z"),
           endTime: new Date("2026-05-04T09:30:00.000Z"),
-        },
+          OR: [
+            { rescheduleClaimedAt: null },
+            {
+              rescheduleClaimedAt: {
+                lte: new Date("2026-05-03T23:50:00.000Z"),
+              },
+            },
+          ],
+        }),
         data: {
           startTime: new Date("2026-05-11T09:00:00.000Z"),
           endTime: new Date("2026-05-11T09:30:00.000Z"),
+          rescheduleClaimedAt: new Date(),
         },
       }),
     );
@@ -729,6 +781,68 @@ describe("public booking", () => {
         ),
         cancelUrl: expect.stringContaining("/book/cancel/booking-id?token="),
       }),
+    );
+  });
+
+  it("rejects competing mutations while a reschedule is writing to the calendar", async () => {
+    let booking = bookingRecord({
+      cancelTokenHash: hashToken("manage-token"),
+      provider: "google",
+      providerConnectionId: "connection-id",
+      providerCalendarId: "primary",
+      providerEventId: "provider-event-id",
+    } as never);
+    const providerStarted = Promise.withResolvers<void>();
+    const releaseProvider = Promise.withResolvers<void>();
+    prisma.booking.findUnique.mockImplementation(
+      async () => ({ ...booking }) as never,
+    );
+    prisma.booking.findMany.mockResolvedValue([]);
+    prisma.booking.updateMany.mockImplementation(async ({ where, data }) => {
+      if (where?.OR?.length && booking.rescheduleClaimedAt) return { count: 0 };
+      booking = { ...booking, ...data } as typeof booking;
+      return { count: 1 };
+    });
+    vi.mocked(updateCalendarEvent).mockImplementation(async () => {
+      providerStarted.resolve();
+      await releaseProvider.promise;
+    });
+    const reschedule = (startTime: string) =>
+      reschedulePublicBooking({
+        id: booking.id,
+        token: "manage-token",
+        startTime,
+        guestTimezone: "UTC",
+        logger,
+      });
+
+    const first = reschedule("2026-05-11T09:00:00.000Z");
+    try {
+      await Promise.race([providerStarted.promise, first]);
+      await expect(
+        reschedule("2026-05-11T09:30:00.000Z"),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+      });
+      await expect(
+        cancelPublicBooking({
+          id: booking.id,
+          token: "manage-token",
+          logger,
+        }),
+      ).rejects.toMatchObject({ statusCode: 409 });
+      expect(updateCalendarEvent).toHaveBeenCalledTimes(1);
+      expect(cancelCalendarEvent).not.toHaveBeenCalled();
+    } finally {
+      releaseProvider.resolve();
+      await first;
+    }
+
+    expect(booking.rescheduleClaimedAt).toBeNull();
+    await expect(reschedule("2026-05-11T09:30:00.000Z")).resolves.toMatchObject(
+      {
+        startTime: "2026-05-11T09:30:00.000Z",
+      },
     );
   });
 
@@ -803,6 +917,7 @@ describe("public booking", () => {
         data: {
           startTime: new Date("2026-05-04T09:00:00.000Z"),
           endTime: new Date("2026-05-04T09:30:00.000Z"),
+          rescheduleClaimedAt: null,
         },
       }),
     );
@@ -965,6 +1080,74 @@ describe("public booking", () => {
     );
   });
 
+  it("lets a booking move to a slot that overlaps its own current time", async () => {
+    vi.mocked(updateCalendarEvent).mockResolvedValue(undefined);
+    // Google freebusy clips busy blocks to the requested window, so the
+    // booking's own event only matches the excluded period when the query
+    // covers the whole booking.
+    const ownEvent = {
+      start: new Date("2026-05-04T09:00:00.000Z"),
+      end: new Date("2026-05-04T10:00:00.000Z"),
+    };
+    vi.mocked(getUnifiedCalendarAvailability).mockImplementation(
+      async ({ startDate, endDate }) => {
+        const windowStart = new Date(startDate);
+        const windowEnd = new Date(endDate);
+        if (ownEvent.end <= windowStart || ownEvent.start >= windowEnd) {
+          return [];
+        }
+        return [
+          {
+            start: (ownEvent.start < windowStart
+              ? windowStart
+              : ownEvent.start
+            ).toISOString(),
+            end: (ownEvent.end > windowEnd
+              ? windowEnd
+              : ownEvent.end
+            ).toISOString(),
+          },
+        ];
+      },
+    );
+    mockBookingLinkConfig({
+      durationMinutes: 60,
+      windows: [{ weekday: 1, startMinutes: 9 * 60, endMinutes: 11 * 60 }],
+    });
+    prisma.booking.findUnique.mockResolvedValue(
+      bookingRecord({
+        cancelTokenHash: hashToken("manage-token"),
+        provider: "google",
+        providerConnectionId: "connection-id",
+        providerCalendarId: "primary",
+        providerEventId: "provider-event-id",
+        startTime: ownEvent.start,
+        endTime: ownEvent.end,
+        status: BookingStatus.CONFIRMED,
+      }),
+    );
+    prisma.booking.findMany.mockResolvedValue([]);
+    prisma.booking.updateMany.mockResolvedValue({ count: 1 });
+    prisma.booking.findUniqueOrThrow.mockResolvedValue(
+      bookingRecord({
+        startTime: new Date("2026-05-04T09:30:00.000Z"),
+        endTime: new Date("2026-05-04T10:30:00.000Z"),
+        status: BookingStatus.CONFIRMED,
+      }),
+    );
+
+    await expect(
+      reschedulePublicBooking({
+        id: "booking-id",
+        token: "manage-token",
+        startTime: "2026-05-04T09:30:00.000Z",
+        guestTimezone: "UTC",
+        logger,
+      }),
+    ).resolves.toBeDefined();
+    expect(updateCalendarEvent).toHaveBeenCalled();
+  });
+
   it("returns public management metadata for confirmed future bookings", async () => {
     prisma.booking.findUnique.mockResolvedValue(
       bookingRecord({
@@ -993,6 +1176,7 @@ describe("public booking", () => {
           description: "Talk through fit.",
           locationValue: "Room 3",
           hostName: "Host User",
+          hostImage: "https://example.com/host-avatar.jpg",
         }),
       }),
     );
@@ -1044,10 +1228,10 @@ describe("public booking", () => {
       emailAccountId: "email-account-id",
       destinationCalendarId: "calendar-row-id",
       availabilitySchedule: {
-        timezone: "UTC",
         windows: [{ weekday: 1, startMinutes: 9 * 60, endMinutes: 10 * 60 }],
       },
       emailAccount: {
+        timezone: "UTC",
         calendarConnections: [
           { id: "connection-id", calendars: [{ id: "other-calendar-id" }] },
         ],
@@ -1083,6 +1267,7 @@ function mockBookingLinkConfig(
   overrides: {
     durationMinutes?: number;
     windows?: { weekday: number; startMinutes: number; endMinutes: number }[];
+    timezone?: string;
   } = {},
 ) {
   prisma.bookingLink.findFirst.mockResolvedValue({
@@ -1097,12 +1282,12 @@ function mockBookingLinkConfig(
     emailAccountId: "email-account-id",
     destinationCalendarId: "calendar-row-id",
     availabilitySchedule: {
-      timezone: "UTC",
       windows: overrides.windows ?? [
         { weekday: 1, startMinutes: 9 * 60, endMinutes: 10 * 60 },
       ],
     },
     emailAccount: {
+      timezone: overrides.timezone ?? "UTC",
       name: "Host User",
       calendarConnections: [
         { id: "connection-id", calendars: [{ id: "calendar-row-id" }] },
@@ -1143,6 +1328,7 @@ function bookingRecordBase() {
     cancelTokenHash: hashToken("cancel-token"),
     cancellationReason: null,
     idempotencyToken: "token-1",
+    rescheduleClaimedAt: null as Date | null,
     createdAt: new Date("2026-05-01T00:00:00.000Z"),
     updatedAt: new Date("2026-05-01T00:00:00.000Z"),
     bookingLink: {
@@ -1153,12 +1339,11 @@ function bookingRecordBase() {
       slotIntervalMinutes: 30,
       locationType: BookingLinkLocationType.CUSTOM,
       locationValue: "Video link",
-      availabilitySchedule: {
-        timezone: "UTC",
-      },
       emailAccount: {
+        timezone: "UTC",
         email: "host@example.com",
         name: "Host User",
+        image: "https://example.com/host-avatar.jpg",
       },
     },
   };

@@ -1,12 +1,17 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
+import isEqual from "lodash/isEqual";
+import { toggleRule } from "@/utils/rule/toggle-rule";
+import { getDefaultMailSplitDrafts } from "@/utils/split-inbox/default-splits";
 import { ONBOARDING_PROCESS_EMAILS_COUNT } from "@/utils/config";
 import { after } from "next/server";
 import {
+  RULE_ANALYTICS_EVENTS,
+  trackRuleEvent,
+} from "@/utils/analytics/rule-events.server";
+import {
   createRuleBody,
   updateRuleBody,
-  updateRuleSettingsBody,
   enableDraftRepliesBody,
   enableMultiRuleSelectionBody,
   updateDraftReplyConfidenceBody,
@@ -18,11 +23,13 @@ import {
   toggleAllRulesBody,
   copyRulesFromAccountBody,
   importRulesBody,
+  type ImportedRule,
 } from "@/utils/actions/rule.validation";
 import prisma from "@/utils/prisma";
 import { isDuplicateError, isNotFoundError } from "@/utils/prisma-helpers";
 import { flattenConditions } from "@/utils/condition";
 import { ActionType, SystemType } from "@/generated/prisma/enums";
+import type { Action, Rule } from "@/generated/prisma/client";
 import { sanitizeActionFields } from "@/utils/action-item";
 import {
   deleteRule,
@@ -32,23 +39,23 @@ import {
   createRuleWithResolvedActions,
   replaceRuleWithResolvedActions,
   setRuleEnabled,
-  updateRuleInstructions,
   type RuleActionCreateData,
   addActionOwnershipToInput,
+  assertIntegrationActionsConnected,
 } from "@/utils/rule/rule";
 import { SafeError } from "@/utils/error";
 import {
   getRuleConfig,
-  getSystemRuleActionTypes,
   getCategoryAction,
   getActionTypesForCategoryAction,
+  STANDARD_CATEGORY_SYSTEM_TYPES,
 } from "@/utils/rule/consts";
 import { actionClient, actionClientUser } from "@/utils/actions/safe-action";
 import { assertRuleIsNotOrgManaged } from "@/utils/organizations/rules";
 import { env } from "@/env";
-import { prefixPath } from "@/utils/path";
 import { ONE_WEEK_MINUTES } from "@/utils/date";
 import { createEmailProvider } from "@/utils/email/provider";
+import type { EmailProvider } from "@/utils/email/types";
 import { resolveLabelNameAndId } from "@/utils/label/resolve-label";
 import type { Logger } from "@/utils/logger";
 import { validateGmailLabelName } from "@/utils/gmail/label-validation";
@@ -58,6 +65,7 @@ import { getEmailAccountForRuleExecution } from "@/utils/user/get";
 import type { AttachmentSourceInput } from "@/utils/attachments/source-schema";
 import { assertCanUseDigestsIfNeeded } from "@/utils/premium/server";
 import { toCreateOrUpdateRuleCondition } from "@/utils/rule/create-rule-condition";
+import { setDefaultMailSplits } from "@/utils/split-inbox/default-splits.server";
 
 export const createRuleAction = actionClient
   .metadata({ name: "createRule" })
@@ -129,7 +137,12 @@ export const updateRuleAction = actionClient
     }) => {
       await assertRuleIsNotOrgManaged({ ruleId: id, emailAccountId });
 
-      await assertCanUseDigestsIfNeeded(userId, actions);
+      const existingRule = await prisma.rule.findFirst({
+        where: { id, emailAccountId },
+        select: { actions: { select: { type: true } } },
+      });
+
+      await assertCanUseDigestsIfNeeded(userId, actions, existingRule?.actions);
 
       const conditions = flattenConditions(conditionsInput, logger);
 
@@ -169,28 +182,6 @@ export const updateRuleAction = actionClient
     },
   );
 
-export const updateRuleSettingsAction = actionClient
-  .metadata({ name: "updateRuleSettings" })
-  .inputSchema(updateRuleSettingsBody)
-  .action(
-    async ({ ctx: { emailAccountId }, parsedInput: { id, instructions } }) => {
-      await assertRuleIsNotOrgManaged({ ruleId: id, emailAccountId });
-
-      const currentRule = await prisma.rule.findUnique({
-        where: { id, emailAccountId },
-      });
-      if (!currentRule) throw new SafeError("Rule not found");
-
-      await updateRuleInstructions({
-        ruleId: id,
-        emailAccountId,
-        instructions,
-      });
-
-      revalidatePath(prefixPath(emailAccountId, "/reply-zero"));
-    },
-  );
-
 export const enableDraftRepliesAction = actionClient
   .metadata({ name: "enableDraftReplies" })
   .inputSchema(enableDraftRepliesBody)
@@ -200,6 +191,24 @@ export const enableDraftRepliesAction = actionClient
       parsedInput: { enable },
     }) => {
       if (env.NEXT_PUBLIC_AUTO_DRAFT_DISABLED && enable) return;
+
+      // Turning drafts off must not stop To Reply labelling, so the rule stays
+      // enabled and only its draft action goes. Follow-up drafts stop too.
+      if (!enable) {
+        await prisma.$transaction([
+          prisma.action.deleteMany({
+            where: {
+              rule: { emailAccountId, systemType: SystemType.TO_REPLY },
+              type: ActionType.DRAFT_EMAIL,
+            },
+          }),
+          prisma.emailAccount.update({
+            where: { id: emailAccountId },
+            data: { followUpAutoDraftEnabled: false },
+          }),
+        ]);
+        return;
+      }
 
       const existingRule = await prisma.rule.findUnique({
         where: {
@@ -211,52 +220,37 @@ export const enableDraftRepliesAction = actionClient
         include: { actions: true },
       });
 
-      if (!existingRule && !enable) {
-        return;
-      }
-
       const rule = existingRule
-        ? existingRule.enabled === enable
+        ? existingRule.enabled
           ? existingRule
           : await setRuleEnabled({
               ruleId: existingRule.id,
               emailAccountId,
-              enabled: enable,
+              enabled: true,
             })
         : await toggleRule({
             emailAccountId,
-            enabled: enable,
+            enabled: true,
             systemType: SystemType.TO_REPLY,
             provider,
             ruleId: undefined,
             logger,
           });
 
-      if (enable) {
-        const alreadyDraftingReplies = rule.actions.find(
-          (a) => a.type === ActionType.DRAFT_EMAIL,
-        );
-        if (!alreadyDraftingReplies) {
-          await prisma.action.create({
-            data: addActionOwnershipToInput(
-              {
-                ruleId: rule.id,
-                type: ActionType.DRAFT_EMAIL,
-              },
-              emailAccountId,
-            ),
-          });
-        }
-      } else {
-        await prisma.action.deleteMany({
-          where: {
-            ruleId: rule.id,
-            type: ActionType.DRAFT_EMAIL,
-          },
+      const alreadyDraftingReplies = rule.actions.some(
+        (a) => a.type === ActionType.DRAFT_EMAIL,
+      );
+      if (!alreadyDraftingReplies) {
+        await prisma.action.create({
+          data: addActionOwnershipToInput(
+            {
+              ruleId: rule.id,
+              type: ActionType.DRAFT_EMAIL,
+            },
+            emailAccountId,
+          ),
         });
       }
-
-      revalidatePath(prefixPath(emailAccountId, "/reply-zero"));
     },
   );
 
@@ -311,8 +305,6 @@ export const deleteRuleAction = actionClient
         emailAccountId,
         groupId: rule.groupId,
       });
-
-      revalidatePath(prefixPath(emailAccountId, `/assistant/rule/${id}`));
     } catch (error) {
       if (isNotFoundError(error)) return;
       throw error;
@@ -340,7 +332,16 @@ export const createRulesOnboardingAction = actionClient
       });
       if (!emailAccount) throw new SafeError("User not found");
 
+      const emailProvider = await createEmailProvider({
+        emailAccountId,
+        provider,
+        logger,
+      });
+
       const promises: Promise<unknown>[] = [];
+      const defaultSplitRulePromises: Array<
+        ReturnType<typeof upsertSystemRule>
+      > = [];
 
       const isSet = (
         value: string | undefined | null,
@@ -351,7 +352,7 @@ export const createRulesOnboardingAction = actionClient
         | "move_folder"
         | "move_folder_delayed" => value !== "none" && value !== undefined;
 
-      async function createSystemRuleForOnboarding(
+      function createSystemRuleForOnboarding(
         systemType: SystemType,
         userSelectedAction?: CategoryAction,
       ) {
@@ -362,13 +363,12 @@ export const createRulesOnboardingAction = actionClient
 
         const promise = (async () => {
           const actions = await getActionsFromCategoryAction({
-            emailAccountId,
             ruleName: name,
             categoryAction,
             label,
             hasDigest: false,
             draftReply: !!ruleConfiguration.draftReply,
-            provider,
+            emailProvider,
             logger,
             systemType,
           });
@@ -386,6 +386,8 @@ export const createRulesOnboardingAction = actionClient
         })();
 
         promises.push(promise);
+
+        return promise;
       }
 
       async function deleteRule(
@@ -405,20 +407,12 @@ export const createRulesOnboardingAction = actionClient
       }
 
       // Process system rules
-      const systemRules = [
-        SystemType.TO_REPLY,
-        SystemType.NEWSLETTER,
-        SystemType.MARKETING,
-        SystemType.CALENDAR,
-        SystemType.RECEIPT,
-        SystemType.NOTIFICATION,
-        SystemType.COLD_EMAIL,
-      ];
-
-      for (const type of systemRules) {
+      for (const type of STANDARD_CATEGORY_SYSTEM_TYPES) {
         const config = systemCategoryMap.get(type);
         if (config && isSet(config.action)) {
-          createSystemRuleForOnboarding(type, config.action);
+          defaultSplitRulePromises.push(
+            createSystemRuleForOnboarding(type, config.action),
+          );
         } else {
           deleteRule(type, emailAccountId);
         }
@@ -443,13 +437,12 @@ export const createRulesOnboardingAction = actionClient
       for (const customCategory of customCategories) {
         if (customCategory.action && isSet(customCategory.action)) {
           const actions = await getActionsFromCategoryAction({
-            emailAccountId,
             ruleName: customCategory.name,
             categoryAction: customCategory.action,
             label: customCategory.name,
             hasDigest: false,
             draftReply: false,
-            provider,
+            emailProvider,
             logger,
             systemType: undefined,
           });
@@ -478,6 +471,17 @@ export const createRulesOnboardingAction = actionClient
       }
 
       await Promise.allSettled(promises);
+
+      try {
+        const systemRules = await Promise.all(defaultSplitRulePromises);
+        await setDefaultMailSplits({
+          emailAccountId,
+          defaultSplits: getDefaultMailSplitDrafts(systemRules),
+          enabled: true,
+        });
+      } catch (error) {
+        logger.error("Error creating default mail splits", { error });
+      }
 
       after(() =>
         bulkProcessInboxEmails({
@@ -534,6 +538,14 @@ export const toggleAllRulesAction = actionClient
         }),
       ]);
     }
+
+    after(() =>
+      trackRuleEvent({
+        emailAccountId,
+        event: RULE_ANALYTICS_EVENTS.allRulesToggled,
+        properties: { enabled },
+      }),
+    );
 
     return { success: true };
   });
@@ -694,111 +706,6 @@ export const copyRulesFromAccountAction = actionClientUser
     },
   );
 
-async function toggleRule({
-  ruleId,
-  systemType,
-  enabled,
-  emailAccountId,
-  provider,
-  logger,
-}: {
-  ruleId: string | undefined;
-  systemType: SystemType | undefined;
-  enabled: boolean;
-  emailAccountId: string;
-  provider: string;
-  logger: Logger;
-}) {
-  if (ruleId) {
-    await assertRuleIsNotOrgManaged({ ruleId, emailAccountId });
-    return await setRuleEnabled({ ruleId, emailAccountId, enabled });
-  }
-
-  if (!systemType) {
-    throw new SafeError("System type is required");
-  }
-
-  const existingRule = await prisma.rule.findUnique({
-    where: {
-      emailAccountId_systemType: {
-        emailAccountId,
-        systemType,
-      },
-    },
-  });
-
-  if (existingRule) {
-    return await setRuleEnabled({
-      ruleId: existingRule.id,
-      emailAccountId,
-      enabled,
-    });
-  }
-
-  const emailProvider = await createEmailProvider({
-    emailAccountId,
-    provider,
-    logger,
-  });
-
-  const ruleConfig = getRuleConfig(systemType);
-  const actionTypes = getSystemRuleActionTypes(systemType, provider);
-
-  const actions: RuleActionCreateData[] = [];
-
-  for (const actionType of actionTypes) {
-    if (actionType.includeFolder) {
-      const folderId = await emailProvider.getOrCreateFolderIdByName(
-        ruleConfig.name,
-      );
-      actions.push({
-        type: actionType.type,
-        folderId,
-        folderName: ruleConfig.name,
-      });
-    } else if (actionType.includeLabel) {
-      const labelInfo = await resolveLabelNameAndId({
-        emailProvider,
-        label: ruleConfig.label,
-        labelId: null,
-      });
-      actions.push({
-        type: actionType.type,
-        labelId: labelInfo.labelId,
-        label: labelInfo.label,
-      });
-    } else {
-      actions.push({
-        type: actionType.type,
-      });
-    }
-  }
-
-  const upsertedRule = await upsertSystemRule({
-    name: ruleConfig.name,
-    instructions: ruleConfig.instructions,
-    actions,
-    emailAccountId,
-    systemType,
-    runOnThreads: ruleConfig.runOnThreads,
-    enabled,
-    logger,
-  });
-
-  if (!upsertedRule) {
-    logger.error("Failed to upsert system rule");
-    throw new SafeError("Failed to create rule");
-  }
-
-  logger.info("Successfully upserted system rule", {
-    ruleId: upsertedRule.id,
-    ruleName: upsertedRule.name,
-    systemType: upsertedRule.systemType,
-  });
-
-  return upsertedRule;
-}
-
 function mapActionToSanitizedFields(action: {
   type: ActionType;
   messagingChannelId?: string | null;
@@ -817,7 +724,18 @@ function mapActionToSanitizedFields(action: {
   folderId?: { value?: string | null } | null;
   delayInMinutes?: number | null;
   staticAttachments?: AttachmentSourceInput[] | null;
+  integrationName?: string | null;
+  integrationToolName?: string | null;
+  integrationArgs?: Record<string, string | null | undefined> | null;
 }) {
+  const nonEmptyIntegrationArgs = action.integrationArgs
+    ? (Object.fromEntries(
+        Object.entries(action.integrationArgs).filter(
+          ([, value]) => typeof value === "string" && value.trim() !== "",
+        ),
+      ) as Record<string, string>)
+    : undefined;
+
   const sanitized = sanitizeActionFields({
     type: action.type,
     messagingChannelId: action.messagingChannelId ?? null,
@@ -835,6 +753,9 @@ function mapActionToSanitizedFields(action: {
     staticAttachments: action.staticAttachments?.length
       ? action.staticAttachments
       : undefined,
+    integrationName: action.integrationName,
+    integrationToolName: action.integrationToolName,
+    integrationArgs: nonEmptyIntegrationArgs,
   });
 
   return {
@@ -854,6 +775,9 @@ function mapActionToSanitizedFields(action: {
     folderId: sanitized.folderId ?? null,
     delayInMinutes: sanitized.delayInMinutes ?? null,
     staticAttachments: sanitized.staticAttachments ?? null,
+    integrationName: sanitized.integrationName ?? null,
+    integrationToolName: sanitized.integrationToolName ?? null,
+    integrationArgs: sanitized.integrationArgs ?? null,
   };
 }
 
@@ -943,32 +867,24 @@ async function resolveActionLabels<
 }
 
 async function getActionsFromCategoryAction({
-  emailAccountId,
   ruleName,
   categoryAction,
   label,
   draftReply,
   hasDigest,
-  provider,
+  emailProvider,
   logger,
   systemType,
 }: {
-  emailAccountId: string;
   ruleName: string;
   categoryAction: CategoryAction;
   label: string;
   hasDigest: boolean;
   draftReply: boolean;
-  provider: string;
+  emailProvider: EmailProvider;
   logger: Logger;
   systemType?: SystemType;
 }): Promise<RuleActionCreateData[]> {
-  const emailProvider = await createEmailProvider({
-    emailAccountId,
-    provider,
-    logger,
-  });
-
   function normalizeCategory(action: CategoryAction) {
     switch (action) {
       case "label_archive_delayed":
@@ -1065,16 +981,16 @@ export const importRulesAction = actionClient
 
       const existingRules = await prisma.rule.findMany({
         where: { emailAccountId, organizationRuleId: null },
-        select: { id: true, name: true, systemType: true },
+        include: { actions: true },
       });
 
       const rulesByName = new Map(
-        existingRules.map((r) => [r.name.toLowerCase(), r.id]),
+        existingRules.map((r) => [r.name.toLowerCase(), r]),
       );
       const rulesBySystemType = new Map(
         existingRules
           .filter((r) => r.systemType)
-          .map((r) => [r.systemType!, r.id]),
+          .map((r) => [r.systemType!, r]),
       );
 
       let createdCount = 0;
@@ -1084,7 +1000,7 @@ export const importRulesAction = actionClient
       for (const rule of rules) {
         try {
           // Match by systemType first, then by name
-          const existingRuleId = rule.systemType
+          const existingRule = rule.systemType
             ? rulesBySystemType.get(rule.systemType)
             : rulesByName.get(rule.name.toLowerCase());
 
@@ -1102,12 +1018,28 @@ export const importRulesAction = actionClient
             folderId: null,
             url: action.url,
             delayInMinutes: action.delayInMinutes,
+            integrationName: action.integrationName,
+            integrationToolName: action.integrationToolName,
+            integrationArgs: action.integrationArgs ?? undefined,
           }));
 
-          if (existingRuleId) {
+          await assertIntegrationActionsConnected(
+            mappedActions,
+            emailAccountId,
+          );
+
+          if (existingRule) {
+            const keepLearnedPatterns = importKeepsLearnedPatterns(
+              existingRule,
+              rule,
+              mappedActions,
+            );
             await replaceRuleWithResolvedActions({
-              ruleId: existingRuleId,
+              ruleId: existingRule.id,
               emailAccountId,
+              expectedUpdatedAt: keepLearnedPatterns
+                ? existingRule.updatedAt
+                : undefined,
               data: {
                 instructions: rule.instructions,
                 enabled: rule.enabled ?? true,
@@ -1119,7 +1051,7 @@ export const importRulesAction = actionClient
                 to: rule.to,
                 subject: rule.subject,
                 body: rule.body,
-                groupId: null,
+                ...(!keepLearnedPatterns && { groupId: null }),
               },
               actions: mappedActions,
             });
@@ -1161,3 +1093,67 @@ export const importRulesAction = actionClient
       return { createdCount, updatedCount, skippedCount };
     },
   );
+
+function importKeepsLearnedPatterns(
+  existingRule: Rule & { actions: Action[] },
+  importedRule: ImportedRule,
+  importedActions: RuleActionCreateData[],
+) {
+  if (
+    !existingRule.groupId ||
+    existingRule.actions.length !== importedActions.length
+  )
+    return false;
+
+  const conditionFields = [
+    "instructions",
+    "runOnThreads",
+    "conditionalOperator",
+    "categoryFilterType",
+    "from",
+    "to",
+    "subject",
+    "body",
+  ] as const;
+  if (
+    conditionFields.some(
+      (field) =>
+        importedRule[field] !== undefined &&
+        existingRule[field] !== importedRule[field],
+    )
+  ) {
+    return false;
+  }
+
+  const actionFields = [
+    "type",
+    "label",
+    "to",
+    "cc",
+    "bcc",
+    "subject",
+    "content",
+    "folderName",
+    "url",
+    "delayInMinutes",
+    "integrationName",
+    "integrationToolName",
+    "integrationArgs",
+    "messagingChannelId",
+    "staticAttachments",
+  ] as const;
+  const unmatched = [...existingRule.actions];
+  return importedActions.every((action) => {
+    const index = unmatched.findIndex(
+      (existing) =>
+        (!existing.labelId || existing.label) &&
+        (!existing.folderId || existing.folderName) &&
+        actionFields.every((field) =>
+          isEqual(existing[field] ?? null, action[field] ?? null),
+        ),
+    );
+    if (index === -1) return false;
+    unmatched.splice(index, 1);
+    return true;
+  });
+}

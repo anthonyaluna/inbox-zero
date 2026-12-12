@@ -1,6 +1,7 @@
+import { enrichSenderStats } from "@/utils/senders/enrich";
 import { NextResponse } from "next/server";
 import { subMonths } from "date-fns/subMonths";
-import { sendInboxHealthEmail } from "@inboxzero/resend";
+import { sendInboxHealthEmail } from "@inboxzero/transactional-email";
 import { withEmailAccount, withError } from "@/utils/middleware";
 import { env } from "@/env";
 import { isAuthorizedCronOrInternalRequest } from "@/utils/cron";
@@ -10,15 +11,9 @@ import type { Logger } from "@/utils/logger";
 import { createUnsubscribeToken } from "@/utils/unsubscribe";
 import { getSenderEmailStats } from "@/utils/sender-stats";
 import {
-  findAutoArchiveFilters,
-  findNewsletterStatus,
   getEmailFilters,
   getNewsletterStatuses,
 } from "@/utils/senders/filters";
-import {
-  canonicalizeEmailAddress,
-  getNewsletterSenderDisplayName,
-} from "@/utils/email";
 import { createEmailProvider } from "@/utils/email/provider";
 import { classifyEmailAccountProviderIssue } from "@/utils/email/provider-health";
 import {
@@ -169,33 +164,17 @@ async function sendEmail({
     getSenderEmailStats({
       emailAccountId,
       fromDate: subMonths(now, 3).getTime(),
-      logger,
     }),
     getNewsletterStatuses({ emailAccountId }),
     getEmailFilters(emailProvider, logger),
   ]);
 
-  const senders = senderStats.map((stats) => {
-    const email = canonicalizeEmailAddress(stats.from);
-    return {
-      name: email,
-      fromName: getNewsletterSenderDisplayName({
-        email,
-        fromName: stats.fromName,
-        minFromName: stats.minFromName,
-        maxFromName: stats.fromName,
-      }),
-      value: stats.count,
-      readEmails: stats.readEmails,
-      autoArchived: findAutoArchiveFilters(
-        emailFilters,
-        email,
-        emailProvider,
-      )[0],
-      status: findNewsletterStatus(newsletterStatuses, email),
-    };
+  const { senders } = enrichSenderStats({
+    stats: senderStats.senders,
+    emailFilters,
+    emailProvider,
+    newsletterStatuses,
   });
-
   const emailData = getInboxHealthEmailData(senders);
 
   if (!emailData) {

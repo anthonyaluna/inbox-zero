@@ -2,11 +2,23 @@ import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import prisma from "@/utils/__mocks__/prisma";
 
-const { authMock } = vi.hoisted(() => ({
+const { authMock, mockEnv } = vi.hoisted(() => ({
   authMock: vi.fn(),
+  mockEnv: { bypassPremiumChecks: false },
 }));
 
 vi.mock("@/utils/prisma");
+vi.mock("@/env", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/env")>();
+  return {
+    env: new Proxy(actual.env, {
+      get: (target, key) =>
+        key === "NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS"
+          ? mockEnv.bypassPremiumChecks
+          : Reflect.get(target, key),
+    }),
+  };
+});
 vi.mock("@/utils/auth", () => ({
   auth: authMock,
 }));
@@ -23,6 +35,7 @@ import { GET } from "./route";
 describe("user/me route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockEnv.bypassPremiumChecks = false;
     authMock.mockResolvedValue({
       user: { id: "user-1" },
     });
@@ -48,12 +61,33 @@ describe("user/me route", () => {
               role: "admin",
               organization: {
                 name: "Example Org",
+                members: [
+                  {
+                    emailAccount: {
+                      user: {
+                        id: "org-owner",
+                        premiumId: null,
+                        premiumAdminId: null,
+                      },
+                    },
+                  },
+                ],
               },
             },
           ],
         },
       ],
     } as unknown as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+  });
+
+  it("tells native apps when the server bypasses premium checks", async () => {
+    const request = () =>
+      GET(new NextRequest("http://localhost:3000/api/user/me"), {} as never);
+
+    expect((await (await request()).json()).premiumChecksBypassed).toBe(false);
+
+    mockEnv.bypassPremiumChecks = true;
+    expect((await (await request()).json()).premiumChecksBypassed).toBe(true);
   });
 
   it("returns 401 with isKnownError when not authenticated", async () => {
@@ -100,6 +134,70 @@ describe("user/me route", () => {
         name: "Example User",
       },
     ]);
+    expect(body.canManageBilling).toBe(true);
+    expect(body.billingAccessDenial).toBeNull();
+  });
+
+  it("denies billing access to an organization member even when they are a plan admin", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: "user-1",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      aiProvider: null,
+      aiModel: null,
+      aiApiKey: null,
+      webhookSecret: null,
+      announcementDismissedAt: null,
+      dismissedHints: [],
+      premium: {
+        id: "premium-1",
+        admins: [
+          {
+            id: "user-1",
+          },
+          {
+            id: "org-owner",
+          },
+        ],
+      },
+      emailAccounts: [
+        {
+          id: "acc-1",
+          email: "member@example.com",
+          name: "Example Member",
+          members: [
+            {
+              organizationId: "org-1",
+              role: "member",
+              organization: {
+                name: "Example Org",
+                members: [
+                  {
+                    emailAccount: {
+                      user: {
+                        id: "org-owner",
+                        premiumId: "premium-1",
+                        premiumAdminId: "premium-1",
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const response = await GET(
+      new NextRequest("http://localhost:3000/api/user/me"),
+      {} as never,
+    );
+
+    const body = await response.json();
+
+    expect(body.premium.isAdmin).toBe(false);
+    expect(body.canManageBilling).toBe(false);
+    expect(body.billingAccessDenial).toBe("not_organization_admin");
   });
 
   it("does not expose backend-only Apple subscription identifiers", async () => {

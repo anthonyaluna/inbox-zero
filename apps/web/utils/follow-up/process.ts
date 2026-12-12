@@ -1,6 +1,7 @@
 import prisma from "@/utils/prisma";
 import { getPremiumUserFilter } from "@/utils/premium";
 import { createEmailProvider } from "@/utils/email/provider";
+import { isEmailProviderRateLimitError } from "@/utils/email/is-provider-rate-limit-error";
 import {
   applyFollowUpLabel,
   getOrCreateFollowUpLabel,
@@ -13,7 +14,9 @@ import {
 } from "@/utils/follow-up/send-follow-up-notification";
 import { parseFollowUpNotificationDeliveries } from "@/utils/follow-up/notification-deliveries";
 import { ThreadTrackerType, SystemType } from "@/generated/prisma/enums";
+import { isDraftRepliesEnabled } from "@/utils/rule/draft-replies";
 import type { EmailProvider, EmailLabel } from "@/utils/email/types";
+import type { ParsedMessage } from "@/utils/types";
 import type { Logger } from "@/utils/logger";
 import { captureException, SafeError } from "@/utils/error";
 import {
@@ -40,17 +43,20 @@ import {
   extractNameFromEmail,
   isSameEmailAddress,
 } from "@/utils/email";
-import {
-  isGoogleProvider,
-  isMicrosoftProvider,
-} from "@/utils/email/provider-types";
 import { emailToContent } from "@/utils/mail";
 import { isDuplicateError } from "@/utils/prisma-helpers";
-import { getEmailUrlForOptionalMessage } from "@/utils/url";
+import {
+  getEmailUrlForOptionalMessage,
+  getOpenInMailboxLabel,
+} from "@/utils/url";
 import { env } from "@/env";
 
 const FOLLOW_UP_ELIGIBILITY_WINDOW_MINUTES = 15;
 const FOLLOW_UP_THREAD_SCAN_LIMIT = 50;
+// Completed candidates don't use up the scan limit, so a large labeled backlog
+// would otherwise be re-read in full every run. Each scanned thread is a
+// provider read, and an unbounded scan exceeds Gmail's per-user quota.
+const FOLLOW_UP_MAX_SCANNED_THREADS = 250;
 // Avoid carrying an entire email through channel fan-out beyond any preview limit.
 const FOLLOW_UP_SNIPPET_SOURCE_MAX_CHARS = 3000;
 
@@ -227,9 +233,7 @@ export async function processAccountFollowUps({
   await processFollowUpsForType({
     systemType: SystemType.AWAITING_REPLY,
     thresholdDays: emailAccount.followUpAwaitingReplyDays,
-    generateDraft:
-      emailAccount.followUpAutoDraftEnabled &&
-      !env.NEXT_PUBLIC_AUTO_DRAFT_DISABLED,
+    generateDraft: await shouldGenerateFollowUpDrafts(emailAccount),
     emailAccount,
     provider,
     providerName,
@@ -340,36 +344,10 @@ async function processFollowUpsForType({
     labelId = found.id;
   }
 
-  const threads = await provider.getThreadsWithLabel({
-    labelId,
-    maxResults: FOLLOW_UP_THREAD_SCAN_LIMIT,
-  });
-
-  logger.info("Found threads with label", {
-    systemType,
-    count: threads.length,
-  });
-
   const trackerType =
     systemType === SystemType.AWAITING_REPLY
       ? ThreadTrackerType.AWAITING
       : ThreadTrackerType.NEEDS_REPLY;
-
-  const threadIds = threads.map((t) => t.id);
-  const processedLedger = await getProcessedFollowUpLedger({
-    emailAccountId: emailAccount.id,
-    threadIds,
-  });
-  const processedLedgerStats =
-    summarizeProcessedFollowUpLedger(processedLedger);
-
-  logger.info("Loaded processed follow-up ledger", {
-    systemType,
-    candidateThreadCount: threadIds.length,
-    ledgerThreadCount: processedLedgerStats.threadCount,
-    ledgerMessageIdCount: processedLedgerStats.messageIdCount,
-    ledgerSentAtCount: processedLedgerStats.sentAtCount,
-  });
 
   let processedCount = 0;
   let skippedAlreadyProcessedCount = 0;
@@ -378,269 +356,357 @@ async function processFollowUpsForType({
   let errorCount = 0;
   const skippedAlreadyProcessedThreadIds = new Set<string>();
 
-  for (const thread of threads) {
-    const threadLogger = logger.with({ threadId: thread.id });
+  const scannedThreadIds = new Set<string>();
+  const seenPageTokens = new Set<string>();
+  let pageToken: string | undefined;
 
-    try {
-      const lastMessage = await provider.getLatestMessageFromThreadSnapshot({
-        id: thread.id,
-        messages: thread.messages,
-      });
-      if (!lastMessage) {
-        skippedNoLatestMessageCount++;
-        continue;
-      }
+  // Labels can survive a failed tracker write or cleanup. Only the ledger can
+  // identify completed candidates that should not consume this run's budget.
+  do {
+    const page = await provider.getThreadsWithQuery({
+      query: { labelId },
+      maxResults: Math.min(
+        FOLLOW_UP_THREAD_SCAN_LIMIT -
+          (scannedThreadIds.size - skippedAlreadyProcessedCount),
+        FOLLOW_UP_MAX_SCANNED_THREADS - scannedThreadIds.size,
+      ),
+      pageToken,
+      // Bodies for a page of labeled threads can be megabytes, and Graph
+      // sometimes ends such responses mid-body. The latest message is resolved
+      // per thread below; Outlook loads it in full there, while Gmail bodies
+      // are only fetched when a notification needs one.
+      messageFormat: "metadata",
+      skipParticipantMessages: true,
+    });
+    const threads = page.threads.filter((thread) => {
+      if (scannedThreadIds.has(thread.id)) return false;
+      scannedThreadIds.add(thread.id);
+      return true;
+    });
+    pageToken = page.nextPageToken;
 
-      const messageDate = internalDateToDate(lastMessage.internalDate);
-      if (
-        !hasElapsedBusinessDays({
-          start: messageDate,
-          end: now,
-          days: thresholdDays,
-          windowMinutes: FOLLOW_UP_ELIGIBILITY_WINDOW_MINUTES,
-          timezone: emailAccount.timezone,
-        })
-      ) {
-        skippedTooRecentCount++;
-        continue;
-      }
+    logger.info("Found threads with label", {
+      systemType,
+      count: threads.length,
+    });
 
-      const ledgerEntry = processedLedger.get(thread.id);
-      const processedReason = getFollowUpProcessedReason({
-        processedLedger,
-        threadId: thread.id,
-        messageId: lastMessage.id,
-        sentAt: messageDate,
-      });
+    const threadIds = threads.map((t) => t.id);
+    const processedLedger = await getProcessedFollowUpLedger({
+      emailAccountId: emailAccount.id,
+      threadIds,
+    });
+    const processedLedgerStats =
+      summarizeProcessedFollowUpLedger(processedLedger);
 
-      if (processedReason) {
-        skippedAlreadyProcessedCount++;
-        skippedAlreadyProcessedThreadIds.add(thread.id);
-        threadLogger.info("Skipping already-processed follow-up candidate", {
+    logger.info("Loaded processed follow-up ledger", {
+      systemType,
+      candidateThreadCount: threadIds.length,
+      ledgerThreadCount: processedLedgerStats.threadCount,
+      ledgerMessageIdCount: processedLedgerStats.messageIdCount,
+      ledgerSentAtCount: processedLedgerStats.sentAtCount,
+    });
+
+    for (const thread of threads) {
+      const threadLogger = logger.with({ threadId: thread.id });
+
+      try {
+        const lastMessage = await provider.getLatestMessageFromThreadSnapshot({
+          id: thread.id,
+          messages: thread.messages,
+        });
+        if (!lastMessage) {
+          skippedNoLatestMessageCount++;
+          continue;
+        }
+
+        const messageDate = internalDateToDate(lastMessage.internalDate);
+        if (
+          !hasElapsedBusinessDays({
+            start: messageDate,
+            end: now,
+            days: thresholdDays,
+            windowMinutes: FOLLOW_UP_ELIGIBILITY_WINDOW_MINUTES,
+            timezone: emailAccount.timezone,
+          })
+        ) {
+          skippedTooRecentCount++;
+          continue;
+        }
+
+        const ledgerEntry = processedLedger.get(thread.id);
+        const processedReason = getFollowUpProcessedReason({
+          processedLedger,
+          threadId: thread.id,
+          messageId: lastMessage.id,
+          sentAt: messageDate,
+        });
+
+        if (processedReason) {
+          skippedAlreadyProcessedCount++;
+          skippedAlreadyProcessedThreadIds.add(thread.id);
+          threadLogger.info("Skipping already-processed follow-up candidate", {
+            systemType,
+            messageId: lastMessage.id,
+            sentAt: messageDate.toISOString(),
+            processedReason,
+            ledgerMessageIdCount: ledgerEntry?.messageIds.size ?? 0,
+            ledgerSentAtCount: ledgerEntry?.sentAtTimes.size ?? 0,
+          });
+          continue;
+        }
+
+        threadLogger.info("Follow-up candidate missing from processed ledger", {
           systemType,
           messageId: lastMessage.id,
           sentAt: messageDate.toISOString(),
-          processedReason,
+          trackerType,
+          ledgerThreadKnown: Boolean(ledgerEntry),
           ledgerMessageIdCount: ledgerEntry?.messageIds.size ?? 0,
           ledgerSentAtCount: ledgerEntry?.sentAtTimes.size ?? 0,
         });
-        continue;
-      }
 
-      threadLogger.info("Follow-up candidate missing from processed ledger", {
-        systemType,
-        messageId: lastMessage.id,
-        sentAt: messageDate.toISOString(),
-        trackerType,
-        ledgerThreadKnown: Boolean(ledgerEntry),
-        ledgerMessageIdCount: ledgerEntry?.messageIds.size ?? 0,
-        ledgerSentAtCount: ledgerEntry?.sentAtTimes.size ?? 0,
-      });
-
-      await applyFollowUpLabel({
-        provider,
-        threadId: thread.id,
-        messageId: lastMessage.id,
-        labelId: followUpLabelId,
-        logger: threadLogger,
-      });
-
-      const existingTracker = await prisma.threadTracker.findFirst({
-        where: {
-          emailAccountId: emailAccount.id,
+        await applyFollowUpLabel({
+          provider,
           threadId: thread.id,
-          type: trackerType,
-          resolved: false,
-        },
-        orderBy: { createdAt: "desc" },
-      });
+          messageId: lastMessage.id,
+          labelId: followUpLabelId,
+          logger: threadLogger,
+        });
 
-      let tracker: { id: string; followUpNotifications: unknown };
-      let trackerWritePath: string;
-      if (existingTracker) {
-        try {
-          tracker = await prisma.threadTracker.update({
-            where: { id: existingTracker.id },
-            data: {
-              messageId: lastMessage.id,
-              sentAt: messageDate,
-              followUpAppliedAt: now,
-            },
-          });
-          trackerWritePath = "updated-existing";
-        } catch (error) {
-          if (isDuplicateError(error)) {
-            tracker = await prisma.threadTracker.update({
-              where: {
-                emailAccountId_threadId_messageId: {
-                  emailAccountId: emailAccount.id,
-                  threadId: thread.id,
-                  messageId: lastMessage.id,
-                },
-              },
-              data: {
-                resolved: false,
-                type: trackerType,
-                sentAt: messageDate,
-                followUpAppliedAt: now,
-              },
-            });
-            trackerWritePath = "updated-duplicate";
-          } else {
-            throw error;
-          }
-        }
-      } else {
-        try {
-          tracker = await prisma.threadTracker.create({
-            data: {
-              emailAccountId: emailAccount.id,
-              threadId: thread.id,
-              messageId: lastMessage.id,
-              type: trackerType,
-              sentAt: messageDate,
-              followUpAppliedAt: now,
-            },
-          });
-          trackerWritePath = "created";
-        } catch (error) {
-          if (isDuplicateError(error)) {
-            tracker = await prisma.threadTracker.update({
-              where: {
-                emailAccountId_threadId_messageId: {
-                  emailAccountId: emailAccount.id,
-                  threadId: thread.id,
-                  messageId: lastMessage.id,
-                },
-              },
-              data: {
-                resolved: false,
-                type: trackerType,
-                sentAt: messageDate,
-                followUpAppliedAt: now,
-              },
-            });
-            trackerWritePath = "created-duplicate-updated";
-          } else {
-            throw error;
-          }
-        }
-      }
+        const existingTracker = await prisma.threadTracker.findFirst({
+          where: {
+            emailAccountId: emailAccount.id,
+            threadId: thread.id,
+            type: trackerType,
+            resolved: false,
+          },
+          orderBy: { createdAt: "desc" },
+        });
 
-      threadLogger.info("Stored follow-up tracker state", {
-        trackerId: tracker.id,
-        messageId: lastMessage.id,
-        sentAt: messageDate.toISOString(),
-        trackerType,
-        trackerWritePath,
-      });
-
-      let draftCreated = false;
-      if (generateDraft) {
-        if (isMessageFromUser(lastMessage, emailAccount.email)) {
+        let tracker: { id: string; followUpNotifications: unknown };
+        let trackerWritePath: string;
+        if (existingTracker) {
           try {
-            await generateFollowUpDraft({
-              emailAccount,
-              threadId: thread.id,
-              messageId: lastMessage.id,
-              trackerId: tracker.id,
-              provider,
-              logger: threadLogger,
+            tracker = await prisma.threadTracker.update({
+              where: { id: existingTracker.id },
+              data: {
+                messageId: lastMessage.id,
+                sentAt: messageDate,
+                followUpAppliedAt: now,
+              },
             });
-            draftCreated = true;
-          } catch (draftError) {
-            threadLogger.error("Draft generation failed, label still applied", {
-              error: draftError,
-            });
-            captureException(draftError);
+            trackerWritePath = "updated-existing";
+          } catch (error) {
+            if (isDuplicateError(error)) {
+              tracker = await prisma.threadTracker.update({
+                where: {
+                  emailAccountId_threadId_messageId: {
+                    emailAccountId: emailAccount.id,
+                    threadId: thread.id,
+                    messageId: lastMessage.id,
+                  },
+                },
+                data: {
+                  resolved: false,
+                  type: trackerType,
+                  sentAt: messageDate,
+                  followUpAppliedAt: now,
+                },
+              });
+              trackerWritePath = "updated-duplicate";
+            } else {
+              throw error;
+            }
           }
         } else {
-          threadLogger.info(
-            "Skipping follow-up draft because latest message was not sent by the user",
-            { messageId: lastMessage.id },
-          );
-        }
-      }
-
-      if (notificationChannels.length > 0) {
-        // Fire-and-forget: we try once per (threadId, messageId) and rely on
-        // the ledger to skip next run. Retrying would burn provider rate
-        // limits (Gmail re-labeling, Slack API) if a channel is misconfigured.
-        try {
-          const { name: counterpartyName, email: counterpartyEmail } =
-            resolveFollowUpCounterparty({
-              trackerType,
-              fromHeader: lastMessage.headers.from,
-              toHeader: lastMessage.headers.to,
-            });
-          const notificationDeliveries = await sendFollowUpNotification({
-            channels: notificationChannels,
-            subject: lastMessage.subject || "(no subject)",
-            counterpartyName,
-            counterpartyEmail,
-            trackerType,
-            daysSinceSent: getElapsedBusinessDaysForDisplay({
-              start: messageDate,
-              end: now,
-              timezone: emailAccount.timezone,
-            }),
-            // Provider previews are pre-truncated with no indicator; the full
-            // parsed body lets each channel truncate with an ellipsis instead.
-            snippet:
-              emailToContent(lastMessage, {
-                maxLength: FOLLOW_UP_SNIPPET_SOURCE_MAX_CHARS,
-                extractReply: true,
-              }) ||
-              lastMessage.snippet ||
-              undefined,
-            threadLink:
-              getEmailUrlForOptionalMessage({
-                messageId: lastMessage.id,
-                threadId: thread.id,
-                emailAddress: emailAccount.email,
-                provider: providerName,
-              }) ?? undefined,
-            threadLinkLabel: getThreadLinkLabel(providerName),
-            trackerId: tracker.id,
-            logger: threadLogger,
-          });
-          if (notificationDeliveries.length > 0) {
-            await prisma.threadTracker.update({
-              where: { id: tracker.id },
+          try {
+            tracker = await prisma.threadTracker.create({
               data: {
-                followUpNotifications: [
-                  ...parseFollowUpNotificationDeliveries(
-                    tracker.followUpNotifications,
-                  ),
-                  ...notificationDeliveries,
-                ],
+                emailAccountId: emailAccount.id,
+                threadId: thread.id,
+                messageId: lastMessage.id,
+                type: trackerType,
+                sentAt: messageDate,
+                followUpAppliedAt: now,
               },
             });
+            trackerWritePath = "created";
+          } catch (error) {
+            if (isDuplicateError(error)) {
+              tracker = await prisma.threadTracker.update({
+                where: {
+                  emailAccountId_threadId_messageId: {
+                    emailAccountId: emailAccount.id,
+                    threadId: thread.id,
+                    messageId: lastMessage.id,
+                  },
+                },
+                data: {
+                  resolved: false,
+                  type: trackerType,
+                  sentAt: messageDate,
+                  followUpAppliedAt: now,
+                },
+              });
+              trackerWritePath = "created-duplicate-updated";
+            } else {
+              throw error;
+            }
           }
-          threadLogger.info(
-            "Follow-up notification delivery attempt finished",
-            {
-              trackerId: tracker.id,
-              configuredChannelCount: notificationChannels.length,
-              deliveryCount: notificationDeliveries.length,
-            },
-          );
-        } catch (notifyError) {
-          threadLogger.error(
-            "Follow-up notification failed, label still applied",
-            { error: notifyError },
-          );
-          captureException(notifyError);
         }
-      }
 
-      threadLogger.info("Processed follow-up", { draftCreated });
-      processedCount++;
-    } catch (error) {
-      errorCount++;
-      threadLogger.error("Failed to process thread", { error });
-      captureException(error);
+        threadLogger.info("Stored follow-up tracker state", {
+          trackerId: tracker.id,
+          messageId: lastMessage.id,
+          sentAt: messageDate.toISOString(),
+          trackerType,
+          trackerWritePath,
+        });
+
+        let draftCreated = false;
+        if (generateDraft) {
+          if (isMessageFromUser(lastMessage, emailAccount.email)) {
+            try {
+              await generateFollowUpDraft({
+                emailAccount,
+                threadId: thread.id,
+                messageId: lastMessage.id,
+                trackerId: tracker.id,
+                provider,
+                logger: threadLogger,
+              });
+              draftCreated = true;
+            } catch (draftError) {
+              threadLogger.error(
+                "Draft generation failed, label still applied",
+                {
+                  error: draftError,
+                },
+              );
+              captureException(draftError);
+            }
+          } else {
+            threadLogger.info(
+              "Skipping follow-up draft because latest message was not sent by the user",
+              { messageId: lastMessage.id },
+            );
+          }
+        }
+
+        if (notificationChannels.length > 0) {
+          // Fire-and-forget: we try once per (threadId, messageId) and rely on
+          // the ledger to skip next run. Retrying would burn provider rate
+          // limits (Gmail re-labeling, Slack API) if a channel is misconfigured.
+          try {
+            const notificationMessage = await getNotificationMessage({
+              provider,
+              message: lastMessage,
+              logger: threadLogger,
+            });
+            const { name: counterpartyName, email: counterpartyEmail } =
+              resolveFollowUpCounterparty({
+                trackerType,
+                fromHeader: lastMessage.headers.from,
+                toHeader: lastMessage.headers.to,
+              });
+            const notificationDeliveries = await sendFollowUpNotification({
+              channels: notificationChannels,
+              subject: lastMessage.subject || "(no subject)",
+              counterpartyName,
+              counterpartyEmail,
+              trackerType,
+              daysSinceSent: getElapsedBusinessDaysForDisplay({
+                start: messageDate,
+                end: now,
+                timezone: emailAccount.timezone,
+              }),
+              // Provider previews are pre-truncated with no indicator; the full
+              // parsed body lets each channel truncate with an ellipsis instead.
+              snippet:
+                emailToContent(notificationMessage, {
+                  maxLength: FOLLOW_UP_SNIPPET_SOURCE_MAX_CHARS,
+                  extractReply: true,
+                }) ||
+                lastMessage.snippet ||
+                undefined,
+              threadLink:
+                getEmailUrlForOptionalMessage({
+                  messageId: lastMessage.id,
+                  threadId: thread.id,
+                  emailAddress: emailAccount.email,
+                  provider: providerName,
+                  externalUrl: lastMessage.externalUrl,
+                }) ?? undefined,
+              threadLinkLabel: getOpenInMailboxLabel(providerName) ?? undefined,
+              trackerId: tracker.id,
+              logger: threadLogger,
+            });
+            if (notificationDeliveries.length > 0) {
+              await prisma.threadTracker.update({
+                where: { id: tracker.id },
+                data: {
+                  followUpNotifications: [
+                    ...parseFollowUpNotificationDeliveries(
+                      tracker.followUpNotifications,
+                    ),
+                    ...notificationDeliveries,
+                  ],
+                },
+              });
+            }
+            threadLogger.info(
+              "Follow-up notification delivery attempt finished",
+              {
+                trackerId: tracker.id,
+                configuredChannelCount: notificationChannels.length,
+                deliveryCount: notificationDeliveries.length,
+              },
+            );
+          } catch (notifyError) {
+            threadLogger.error(
+              "Follow-up notification failed, label still applied",
+              { error: notifyError },
+            );
+            captureException(notifyError);
+          }
+        }
+
+        threadLogger.info("Processed follow-up", { draftCreated });
+        processedCount++;
+      } catch (error) {
+        // Throttling applies to the whole mailbox: later threads would fail
+        // the same way. Let the account-level rate-limit recording handle it.
+        if (isEmailProviderRateLimitError({ error, provider: providerName })) {
+          throw error;
+        }
+        errorCount++;
+        threadLogger.error("Failed to process thread", { error });
+        captureException(error);
+      }
     }
+
+    if (pageToken) {
+      if (seenPageTokens.has(pageToken)) {
+        logger.warn("Stopping follow-up scan after repeated page token", {
+          systemType,
+        });
+        break;
+      }
+      seenPageTokens.add(pageToken);
+    }
+  } while (
+    pageToken &&
+    scannedThreadIds.size < FOLLOW_UP_MAX_SCANNED_THREADS &&
+    scannedThreadIds.size - skippedAlreadyProcessedCount <
+      FOLLOW_UP_THREAD_SCAN_LIMIT
+  );
+
+  if (pageToken && scannedThreadIds.size >= FOLLOW_UP_MAX_SCANNED_THREADS) {
+    logger.warn("Stopped follow-up scan at the thread limit", {
+      systemType,
+      scanned: scannedThreadIds.size,
+      skippedAlreadyProcessed: skippedAlreadyProcessedCount,
+    });
   }
 
   const skippedCount =
@@ -663,7 +729,7 @@ async function processFollowUpsForType({
     systemType,
     processed: processedCount,
     skipped: skippedCount,
-    total: threads.length,
+    total: scannedThreadIds.size,
     skippedAlreadyProcessed: skippedAlreadyProcessedCount,
     skippedNoLatestMessage: skippedNoLatestMessageCount,
     skippedTooRecent: skippedTooRecentCount,
@@ -849,8 +915,43 @@ function resolveFollowUpCounterparty({
   return { name, email };
 }
 
-function getThreadLinkLabel(provider: string) {
-  if (isGoogleProvider(provider)) return "Open in Gmail";
-  if (isMicrosoftProvider(provider)) return "Open in Outlook";
-  return "Open email";
+async function getNotificationMessage({
+  provider,
+  message,
+  logger,
+}: {
+  provider: EmailProvider;
+  message: ParsedMessage;
+  logger: Logger;
+}): Promise<ParsedMessage> {
+  if (message.textPlain || message.textHtml) return message;
+
+  // The tracker is already recorded, so the ledger skips this message on later
+  // runs. A failed body fetch must not cost the notification; the provider
+  // snippet is still a usable preview.
+  try {
+    return await provider.getMessage(message.id);
+  } catch (error) {
+    logger.warn("Failed to fetch follow-up notification body", { error });
+    return message;
+  }
+}
+
+async function shouldGenerateFollowUpDrafts(
+  emailAccount: FollowUpReminderAccount,
+) {
+  if (env.NEXT_PUBLIC_AUTO_DRAFT_DISABLED) return false;
+  if (!emailAccount.followUpAutoDraftEnabled) return false;
+
+  const toReplyRule = await prisma.rule.findUnique({
+    where: {
+      emailAccountId_systemType: {
+        emailAccountId: emailAccount.id,
+        systemType: SystemType.TO_REPLY,
+      },
+    },
+    select: { enabled: true, actions: { select: { type: true } } },
+  });
+
+  return isDraftRepliesEnabled(toReplyRule);
 }

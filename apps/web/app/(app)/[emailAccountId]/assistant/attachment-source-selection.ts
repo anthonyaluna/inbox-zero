@@ -1,3 +1,5 @@
+import type { I18n } from "@lingui/core";
+import { plural, t } from "@lingui/core/macro";
 import { AttachmentSourceType } from "@/generated/prisma/enums";
 import {
   getAttachmentSourceKey,
@@ -101,6 +103,29 @@ export function getAttachmentSourceNodeSelection({
 
 export function getDriveSourceTreeNodeId(item: DriveSourceItem) {
   return `${item.driveConnectionId}:${item.type}:${item.id}`;
+}
+
+export function formatAttachmentSourceCount(
+  i18n: I18n,
+  sources: AttachmentSourceInput[],
+) {
+  const folders = sources.filter(
+    (source) => source.type === AttachmentSourceType.FOLDER,
+  ).length;
+  const files = sources.length - folders;
+
+  if (folders > 0 && files > 0) {
+    return t(
+      i18n,
+    )`${plural(folders, { one: "# folder", other: "# folders" })}, ${plural(files, { one: "# file", other: "# files" })}`;
+  }
+  if (folders > 0) {
+    return t(i18n)`${plural(folders, { one: "# folder", other: "# folders" })}`;
+  }
+  if (files > 0) {
+    return t(i18n)`${plural(files, { one: "# file", other: "# files" })}`;
+  }
+  return "";
 }
 
 function toAttachmentSource(item: DriveSourceItem): AttachmentSourceInput {

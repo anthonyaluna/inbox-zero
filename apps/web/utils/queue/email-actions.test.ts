@@ -18,6 +18,79 @@ describe("runAiRules", () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    undefined,
+    false,
+    true,
+  ])("passes the draft preference to rule execution (%s)", async (skipDraftReplies) => {
+    vi.mocked(runRulesAction).mockResolvedValue({ data: [] });
+    await runAiRules("account-id", createThreads("thread-id"), false, {
+      skipDraftReplies,
+    });
+    expect(runRulesAction).toHaveBeenCalledWith("account-id", {
+      messageId: "thread-id-message",
+      threadId: "thread-id",
+      rerun: false,
+      isTest: false,
+      skipDraftReplies: skipDraftReplies ?? false,
+    });
+  });
+
+  it("retries only the email that failed, keeping it queued until it finishes", async () => {
+    vi.mocked(runRulesAction)
+      .mockResolvedValueOnce({ serverError: "Rate limited" })
+      .mockResolvedValue({ data: [] });
+    const runWithRetry = vi.fn(
+      async <T>(operation: () => Promise<T>): Promise<T> => {
+        try {
+          return await operation();
+        } catch {
+          expect(removeFromAiQueueAtom).not.toHaveBeenCalledWith("thread-a");
+          return operation();
+        }
+      },
+    );
+
+    await runAiRules(
+      "account-id",
+      createThreads("thread-a", "thread-b"),
+      false,
+      {
+        runWithRetry,
+      },
+    );
+
+    const processedThreadIds = vi
+      .mocked(runRulesAction)
+      .mock.calls.map(([, input]) => input.threadId);
+    expect(processedThreadIds.sort()).toEqual([
+      "thread-a",
+      "thread-a",
+      "thread-b",
+    ]);
+    expect(removeFromAiQueueAtom).toHaveBeenCalledWith("thread-a");
+  });
+
+  it("does not rerun an email again when retrying it", async () => {
+    vi.mocked(runRulesAction)
+      .mockResolvedValueOnce({ serverError: "Rate limited" })
+      .mockResolvedValue({ data: [] });
+
+    await runAiRules("account-id", createThreads("thread-a"), true, {
+      runWithRetry: async (operation) => {
+        try {
+          return await operation();
+        } catch {
+          return operation();
+        }
+      },
+    });
+
+    expect(
+      vi.mocked(runRulesAction).mock.calls.map(([, input]) => input.rerun),
+    ).toEqual([true, false]);
+  });
+
   it("rejects when rule processing returns a server error", async () => {
     vi.mocked(runRulesAction).mockResolvedValue({
       serverError: "AI automation is unavailable.",
@@ -106,7 +179,7 @@ describe("runAiRules", () => {
       "account-id",
       createThreads("thread-1", "thread-2"),
       false,
-      abortController.signal,
+      { signal: abortController.signal },
     );
     let settled = false;
     const settlementPromise = runPromise.then(

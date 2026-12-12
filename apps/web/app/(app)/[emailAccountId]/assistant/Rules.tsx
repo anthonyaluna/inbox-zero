@@ -12,6 +12,7 @@ import {
   CopyIcon,
 } from "lucide-react";
 import { useMemo } from "react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { LoadingContent } from "@/components/LoadingContent";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader } from "@/components/ui/card";
@@ -39,26 +40,24 @@ import { getActionColor } from "@/components/PlanBadge";
 import { toastError } from "@/components/Toast";
 import { useRules } from "@/hooks/useRules";
 import { LogicalOperator } from "@/generated/prisma/enums";
-import type { ActionType } from "@/generated/prisma/client";
+import type { ActionType, MessagingProvider } from "@/generated/prisma/client";
 import { useAction } from "next-safe-action/hooks";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { prefixPath } from "@/utils/path";
 import type { RulesResponse } from "@/app/api/user/rules/route";
-import {
-  getActionDisplay,
-  getActionIcon,
-  getVisibleActions,
-} from "@/utils/action-display";
+import { getActionIcon, getVisibleActions } from "@/utils/action-display";
+import { getActionDisplayText } from "@/utils/action-display-messages";
 import { RuleDialog } from "./RuleDialog";
 import { useDialogState } from "@/hooks/useDialogState";
 import { useChat } from "@/providers/ChatProvider";
 import { useSidebar } from "@/components/ui/sidebar";
 import { useLabels } from "@/hooks/useLabels";
-import { conditionsToString } from "@/utils/condition";
+import { conditionsToString } from "@/app/(app)/[emailAccountId]/assistant/condition-messages";
 import { TruncatedTooltipText } from "@/components/TruncatedTooltipText";
 import { getRuleConfig, getDefaultActions } from "@/utils/rule/consts";
 import {
   SYSTEM_RULE_ORDER,
+  shouldShowSystemRule,
   sortRulesByCanonicalOrder,
 } from "@/utils/rule/sort";
 import {
@@ -71,6 +70,7 @@ export function Rules({
 }: {
   showAddRuleButton?: boolean;
 }) {
+  const { t, i18n } = useLingui();
   const { data, isLoading, error, mutate } = useRules();
   const { setOpen } = useSidebar();
   const { setInput } = useChat();
@@ -123,7 +123,9 @@ export function Rules({
 
     if (result?.serverError) {
       toastError({
-        description: `There was an error ${enabled ? "enabling" : "disabling"} the rule. ${result.serverError || ""}`,
+        description: enabled
+          ? t`There was an error enabling the rule. ${result.serverError || ""}`
+          : t`There was an error disabling the rule. ${result.serverError || ""}`,
       });
     }
 
@@ -133,43 +135,47 @@ export function Rules({
   const rules: RulesResponse = useMemo(() => {
     const existingRules = data || [];
 
-    const systemRulePlaceholders = SYSTEM_RULE_ORDER.map((systemType) => {
+    const systemRulePlaceholders = SYSTEM_RULE_ORDER.flatMap((systemType) => {
       const existingRule = existingRules.find(
         (r) => r.systemType === systemType,
       );
-      if (existingRule) return existingRule;
+      if (!shouldShowSystemRule(systemType, existingRule)) return [];
+      if (existingRule) return [existingRule];
 
       const ruleConfiguration = getRuleConfig(systemType);
 
-      return {
-        id: `placeholder-${systemType}`,
-        name: ruleConfiguration.name,
-        instructions: ruleConfiguration.instructions,
-        enabled: false,
-        runOnThreads: false,
-        automate: true,
-        actions: getDefaultActions(systemType, provider).map((action) => ({
-          ...action,
-          emailAccountId,
-          messagingChannelEmailAccountId: null,
-        })),
-        group: null,
-        emailAccountId: emailAccountId,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        categoryFilterType: null,
-        conditionalOperator: LogicalOperator.OR,
-        groupId: null,
-        systemType,
-        to: null,
-        from: null,
-        subject: null,
-        body: null,
-        promptText: null,
-        organizationRuleId: null,
-        organizationRuleMemberEnabled: null,
-        organizationRule: null,
-      };
+      return [
+        {
+          id: `placeholder-${systemType}`,
+          name: ruleConfiguration.name,
+          instructions: ruleConfiguration.instructions,
+          enabled: false,
+          runOnThreads: false,
+          automate: true,
+          actions: getDefaultActions(systemType, provider).map((action) => ({
+            ...action,
+            emailAccountId,
+            messagingChannel: null,
+            messagingChannelEmailAccountId: null,
+          })),
+          group: null,
+          emailAccountId: emailAccountId,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          categoryFilterType: null,
+          conditionalOperator: LogicalOperator.OR,
+          groupId: null,
+          systemType,
+          to: null,
+          from: null,
+          subject: null,
+          body: null,
+          promptText: null,
+          organizationRuleId: null,
+          organizationRuleMemberEnabled: null,
+          organizationRule: null,
+        },
+      ];
     });
 
     const userRules = existingRules.filter((rule) => !rule.systemType);
@@ -187,19 +193,25 @@ export function Rules({
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-16 px-2 sm:px-4">Enabled</TableHead>
-                  <TableHead className="px-2 sm:px-4">Name</TableHead>
-                  <TableHead className="hidden sm:table-cell px-2 sm:px-4">
-                    Prompt
+                  <TableHead className="w-16 px-2 sm:px-4">
+                    <Trans>Enabled</Trans>
                   </TableHead>
-                  <TableHead className="px-2 sm:px-4">Action</TableHead>
+                  <TableHead className="px-2 sm:px-4">
+                    <Trans>Name</Trans>
+                  </TableHead>
+                  <TableHead className="hidden sm:table-cell px-2 sm:px-4">
+                    <Trans>Prompt</Trans>
+                  </TableHead>
+                  <TableHead className="px-2 sm:px-4">
+                    <Trans>Action</Trans>
+                  </TableHead>
                   <TableHead className="w-fit whitespace-nowrap px-1">
                     {showAddRuleButton && (
                       <div className="flex justify-end">
                         <div className="my-2">
                           <Button size="sm" onClick={onCreateRule}>
                             <PlusIcon className="mr-2 hidden size-4 md:block" />
-                            Add Rule
+                            <Trans>Add Rule</Trans>
                           </Button>
                         </div>
                       </div>
@@ -232,7 +244,7 @@ export function Rules({
                         className="text-center p-2 sm:p-4"
                       >
                         <Tooltip
-                          content="Disabled by your organization"
+                          content={t`Disabled by your organization`}
                           hide={!isDisabledByOrg}
                         >
                           <span>
@@ -251,15 +263,17 @@ export function Rules({
                         <div className="flex items-center gap-2">
                           {rule.name}
                           {isOrgManaged && (
-                            <Tooltip content="Managed by Organization">
-                              <Badge color="blue">Org</Badge>
+                            <Tooltip content={t`Managed by Organization`}>
+                              <Badge color="blue">
+                                <Trans>Org</Trans>
+                              </Badge>
                             </Tooltip>
                           )}
                         </div>
                       </TableCell>
                       <TableCell className="hidden sm:table-cell p-2 sm:p-4">
                         <TruncatedTooltipText
-                          text={conditionsToString(rule)}
+                          text={conditionsToString(rule, i18n)}
                           maxLength={50}
                           className="max-w-xs"
                         />
@@ -282,7 +296,9 @@ export function Rules({
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <MoreHorizontalIcon className="size-4" />
-                                <span className="sr-only">Toggle menu</span>
+                                <span className="sr-only">
+                                  <Trans>Toggle menu</Trans>
+                                </span>
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent
@@ -300,7 +316,7 @@ export function Rules({
                                     }}
                                   >
                                     <PenIcon className="mr-2 size-4" />
-                                    Edit manually
+                                    <Trans>Edit manually</Trans>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onClick={() => {
@@ -314,7 +330,7 @@ export function Rules({
                                     }}
                                   >
                                     <SparklesIcon className="mr-2 size-4" />
-                                    Edit via AI
+                                    <Trans>Edit via AI</Trans>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onClick={() => {
@@ -324,7 +340,7 @@ export function Rules({
                                     }}
                                   >
                                     <CopyIcon className="mr-2 size-4" />
-                                    Duplicate
+                                    <Trans>Duplicate</Trans>
                                   </DropdownMenuItem>
                                 </>
                               )}
@@ -336,7 +352,7 @@ export function Rules({
                                   )}
                                 >
                                   <HistoryIcon className="mr-2 size-4" />
-                                  History
+                                  <Trans>History</Trans>
                                 </Link>
                               </DropdownMenuItem>
                               {!rule.systemType && !isOrgManaged && (
@@ -346,7 +362,7 @@ export function Rules({
                                   <DropdownMenuItem
                                     onClick={async () => {
                                       const yes = confirm(
-                                        `Are you sure you want to delete the rule "${rule.name}"?`,
+                                        t`Are you sure you want to delete the rule "${rule.name}"?`,
                                       );
                                       if (yes) {
                                         toast.promise(
@@ -362,7 +378,7 @@ export function Rules({
                                             ) {
                                               throw new Error(
                                                 res?.serverError ||
-                                                  "There was an error deleting your rule",
+                                                  t`There was an error deleting your rule`,
                                               );
                                             }
 
@@ -377,13 +393,13 @@ export function Rules({
                                             mutate();
                                           },
                                           {
-                                            loading: "Deleting rule...",
-                                            success: "Rule deleted",
+                                            loading: t`Deleting rule...`,
+                                            success: t`Rule deleted`,
                                             error: (error: unknown) =>
-                                              `Error deleting rule. ${
+                                              t`Error deleting rule. ${
                                                 error instanceof Error
                                                   ? error.message
-                                                  : "There was an error deleting your rule"
+                                                  : t`There was an error deleting your rule`
                                               }`,
                                             finally: () => {
                                               mutate();
@@ -394,7 +410,7 @@ export function Rules({
                                     }}
                                   >
                                     <Trash2Icon className="mr-2 size-4" />
-                                    Delete
+                                    <Trans>Delete</Trans>
                                   </DropdownMenuItem>
                                 </>
                               )}
@@ -441,10 +457,12 @@ export function ActionBadges({
     folderName?: string | null;
     content?: string | null;
     to?: string | null;
+    messagingChannel?: { provider: MessagingProvider } | null;
   }[];
   provider: string;
   labels: Array<{ id: string; name: string }>;
 }) {
+  const { i18n } = useLingui();
   const visibleActions = getVisibleActions(actions);
 
   return (
@@ -459,7 +477,7 @@ export function ActionBadges({
             className="w-fit sm:text-nowrap shrink-0"
           >
             <Icon className="size-3 mr-1.5 hidden sm:block" />
-            {getActionDisplay(action, provider, labels)}
+            {getActionDisplayText(action, provider, labels, i18n)}
           </Badge>
         );
       })}
@@ -473,13 +491,13 @@ function NoRules() {
   return (
     <CardHeader>
       <CardDescription className="flex flex-col items-center gap-4 py-20">
-        You don't have any rules yet.
+        <Trans>You don't have any rules yet.</Trans>
         <div>
           <Button asChild size="sm">
             <Link
               href={getOnboardingStepHref(emailAccountId, STEP_KEYS.LABELS)}
             >
-              Set up default rules
+              <Trans>Set up default rules</Trans>
             </Link>
           </Button>
         </div>

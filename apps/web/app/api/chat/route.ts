@@ -1,8 +1,10 @@
 import { NextResponse, after } from "next/server";
 import {
+  consumeStream,
   convertToModelMessages,
   createUIMessageStream,
   createUIMessageStreamResponse,
+  pruneMessages,
   type UIMessage,
 } from "ai";
 import { withEmailAccount } from "@/utils/middleware";
@@ -14,15 +16,17 @@ import {
 } from "@/utils/ai/assistant/chat";
 import type { Logger } from "@/utils/logger";
 import prisma from "@/utils/prisma";
+import { CHAT_ACCOUNT_MISMATCH_ERROR_CODE } from "@/utils/config";
 import type { Prisma } from "@/generated/prisma/client";
 import { convertToUIMessages } from "@/components/assistant-chat/helpers";
 import { captureException } from "@/utils/error";
 import {
   shouldCompact,
   compactMessages,
+  buildCompactionSummaryMessage,
   extractMemories,
-  RECENT_MESSAGES_TO_KEEP,
 } from "@/utils/ai/assistant/compact";
+import { toChatActionTotals } from "@/utils/ai/assistant/chat-action-totals";
 import { getInboxStatsForChatContext } from "@/utils/ai/assistant/get-inbox-stats-for-chat-context";
 import { formatUtcDate } from "@/utils/date";
 import {
@@ -37,13 +41,28 @@ import {
 } from "@/utils/actions/assistant-chat.validation";
 import { buildInlineEmailActionSystemMessage } from "@/utils/ai/assistant/inline-email-actions";
 import {
+  getLatestStoredMailView,
+  getMailViewChange,
+  getStoredMailView,
+  withMailViewNote,
+} from "@/utils/ai/assistant/mail-view-context";
+import {
   mergeSeenRulesRevision,
   saveLastSeenRulesRevision,
 } from "@/utils/ai/assistant/chat-seen-rules-revision";
 import { getToolFailureWarning } from "@/utils/ai/assistant/chat-response-guard";
 import { flushLoggerSafely } from "@/utils/logger-flush";
+import {
+  claimActiveStream,
+  clearActiveStream,
+  getChatStreamContext,
+  startChatRun,
+} from "@/utils/chat/active-run";
 
-export const maxDuration = 300;
+export const maxDuration = 800;
+
+const RUN_FAILED_NOTICE =
+  "Sorry, something went wrong and I couldn't finish my reply. Please try again.";
 
 export const POST = withEmailAccount("chat", async (request) => {
   const emailAccountId = request.auth.emailAccountId;
@@ -117,8 +136,15 @@ export const POST = withEmailAccount("chat", async (request) => {
   }
 
   if (chat.emailAccountId !== emailAccountId) {
+    request.logger.warn("Chat belongs to another email account", {
+      chatId: data.id,
+    });
     return NextResponse.json(
-      { error: "You are not authorized to access this chat" },
+      {
+        error: "This chat belongs to a different email account.",
+        errorCode: CHAT_ACCOUNT_MISMATCH_ERROR_CODE,
+        isKnownError: true,
+      },
       { status: 403 },
     );
   }
@@ -136,150 +162,178 @@ export const POST = withEmailAccount("chat", async (request) => {
   const chatRunId = crypto.randomUUID();
   const runLogger = request.logger.with({ chatId: chat.id, chatRunId });
 
-  const hiddenInlineActionMessage =
-    buildHiddenInlineActionMessage(inlineActions);
-
-  await saveChatMessage({
-    chat: { connect: { id: chat.id } },
-    id: message.id,
-    role: "user",
-    parts: message.parts,
-    metadata: buildUserChatMessageMetadata({
-      runId: chatRunId,
-      context,
-      inlineActions,
-    }),
-  });
-
-  after(() =>
-    trackFirstTimeEvent({
-      emailAccountId,
-      event: FIRST_TIME_EVENTS.FIRST_CHAT_MESSAGE,
-    }),
-  );
-
-  const latestCompaction = chat.compactions[0];
-
-  const messagesForModel = latestCompaction
-    ? chat.messages.filter(
-        (m) => m.createdAt >= latestCompaction.compactedBeforeCreatedAt,
-      )
-    : chat.messages;
-
-  const conversationUiMessages = [
-    ...convertToUIMessages({ ...chat, messages: messagesForModel }),
-    message,
-  ];
-
-  const uiMessages = [
-    ...conversationUiMessages,
-    ...(hiddenInlineActionMessage ? [hiddenInlineActionMessage] : []),
-  ];
-
-  const conversationModelMessages = await convertToModelMessages(
-    conversationUiMessages,
-  );
-
-  let modelMessages = hiddenInlineActionMessage
-    ? await convertToModelMessages(uiMessages)
-    : conversationModelMessages;
-
-  if (latestCompaction) {
-    modelMessages = [
-      {
-        role: "system" as const,
-        content: `Summary of earlier conversation:\n${latestCompaction.summary}`,
-      },
-      ...modelMessages,
-    ];
+  // The reply's message id doubles as its stream id, so a client can name the
+  // run it wants to stop by the message it is already showing.
+  const streamId = crypto.randomUUID();
+  const chatRun = await startChatRun(streamId);
+  if (!(await claimActiveStream({ chatId: chat.id, streamId }))) {
+    chatRun.end();
+    return NextResponse.json(
+      { error: "A reply is already in progress." },
+      { status: 409 },
+    );
   }
 
-  if (shouldCompact(modelMessages)) {
-    try {
-      const { compactedMessages, summary, compactedCount } =
-        await compactMessages({
+  try {
+    const hiddenInlineActionMessage =
+      buildHiddenInlineActionMessage(inlineActions);
+
+    const latestCompaction = chat.compactions[0];
+
+    const messagesForModel = latestCompaction
+      ? chat.messages.filter(
+          (m) => m.createdAt >= latestCompaction.compactedBeforeCreatedAt,
+        )
+      : chat.messages;
+
+    // Compared against what the model still sees, so a state compacted out of
+    // the history is recorded again.
+    const mailViewChange = getMailViewChange({
+      previous: getLatestStoredMailView(messagesForModel),
+      incoming: data.mailView,
+    });
+
+    const savedUserMessage = await saveChatMessage({
+      chat: { connect: { id: chat.id } },
+      id: message.id,
+      role: "user",
+      parts: message.parts,
+      metadata: buildUserChatMessageMetadata({
+        runId: chatRunId,
+        context,
+        inlineActions,
+        mailView: mailViewChange,
+      }),
+    });
+
+    after(() =>
+      trackFirstTimeEvent({
+        emailAccountId,
+        event: FIRST_TIME_EVENTS.FIRST_CHAT_MESSAGE,
+      }),
+    );
+
+    const conversationUiMessages = [
+      ...convertToUIMessages({
+        ...chat,
+        messages: messagesForModel.map((m) =>
+          m.role === "user"
+            ? withMailViewNote(m, getStoredMailView(m.metadata))
+            : m,
+        ),
+      }),
+      withMailViewNote(message, mailViewChange),
+    ];
+
+    const uiMessages = [
+      ...conversationUiMessages,
+      ...(hiddenInlineActionMessage ? [hiddenInlineActionMessage] : []),
+    ];
+
+    const conversationModelMessages = await convertChatHistoryToModelMessages(
+      conversationUiMessages,
+    );
+
+    let modelMessages = hiddenInlineActionMessage
+      ? await convertChatHistoryToModelMessages(uiMessages)
+      : conversationModelMessages;
+
+    if (latestCompaction) {
+      modelMessages = [
+        buildCompactionSummaryMessage(latestCompaction.summary),
+        ...modelMessages,
+      ];
+    }
+
+    if (shouldCompact(modelMessages)) {
+      try {
+        const {
+          compactedMessages,
+          summary,
+          compactedCount,
+          recentUserMessageCount,
+        } = await compactMessages({
           messages: modelMessages,
+          actionTotals: toChatActionTotals(chat.actionTotals),
           user,
           logger: request.logger,
         });
 
-      if (compactedCount > 0 && summary.trim().length > 0) {
-        modelMessages = compactedMessages;
+        if (compactedCount > 0 && summary.trim().length > 0) {
+          modelMessages = compactedMessages;
 
-        // Compute boundary: keep at least RECENT_MESSAGES_TO_KEEP DB messages.
-        // messagesForModel doesn't include the new user message (saved after query),
-        // so we keep RECENT_MESSAGES_TO_KEEP from the existing set.
-        const keepFromIndex = Math.max(
-          0,
-          messagesForModel.length - RECENT_MESSAGES_TO_KEEP,
-        );
-        const compactedBeforeCreatedAt =
-          messagesForModel[keepFromIndex]?.createdAt ?? new Date();
-
-        const [, memories] = await Promise.all([
-          prisma.$transaction([
-            prisma.chatCompaction.create({
-              data: {
-                chatId: chat.id,
-                summary,
-                messageCount: compactedCount,
-                compactedBeforeCreatedAt,
-              },
-            }),
-            prisma.chat.update({
-              where: { id: chat.id },
-              data: { compactionCount: { increment: 1 } },
-            }),
-          ]),
-          extractMemories({
-            messages: conversationModelMessages,
-            user,
-          }).catch((err) => {
-            request.logger.error("Failed to extract memories", {
-              error: err,
-            });
-            return [];
-          }),
-        ]);
-
-        if (memories.length > 0) {
-          await prisma.chatMemory.createMany({
-            data: memories.map((m) => ({
-              content: m.content,
-              chatId: chat.id,
-              emailAccountId,
-            })),
-            skipDuplicates: true,
+          // The new message and the hidden inline-action message are kept
+          // but not among the stored messages loaded for this run.
+          const compactedBeforeCreatedAt = getCompactionBoundary({
+            storedMessages: messagesForModel,
+            keptStoredUserMessageCount:
+              recentUserMessageCount - 1 - (hiddenInlineActionMessage ? 1 : 0),
+            newMessageCreatedAt: savedUserMessage.createdAt,
           });
+
+          const [, memories] = await Promise.all([
+            prisma.$transaction([
+              prisma.chatCompaction.create({
+                data: {
+                  chatId: chat.id,
+                  summary,
+                  messageCount: compactedCount,
+                  compactedBeforeCreatedAt,
+                },
+              }),
+              prisma.chat.update({
+                where: { id: chat.id },
+                data: { compactionCount: { increment: 1 } },
+              }),
+            ]),
+            extractMemories({
+              messages: conversationModelMessages,
+              user,
+            }).catch((err) => {
+              request.logger.error("Failed to extract memories", {
+                error: err,
+              });
+              return [];
+            }),
+          ]);
+
+          if (memories.length > 0) {
+            await prisma.chatMemory.createMany({
+              data: memories.map((m) => ({
+                content: m.content,
+                chatId: chat.id,
+                emailAccountId,
+              })),
+              skipDuplicates: true,
+            });
+          }
         }
+      } catch (compactionError) {
+        request.logger.error(
+          "Chat compaction failed, continuing with full history",
+          {
+            error: compactionError,
+          },
+        );
       }
-    } catch (compactionError) {
-      request.logger.error(
-        "Chat compaction failed, continuing with full history",
-        {
-          error: compactionError,
-        },
-      );
     }
-  }
 
-  let memories: { content: string; date: string }[] = [];
-  try {
-    const recentMemories = await prisma.chatMemory.findMany({
-      where: { emailAccountId },
-      orderBy: { createdAt: "desc" },
-      take: 20,
-      select: { content: true, createdAt: true },
-    });
-    memories = recentMemories.map((m) => ({
-      content: m.content,
-      date: formatUtcDate(m.createdAt),
-    }));
-  } catch (error) {
-    request.logger.warn("Failed to load memories for chat", { error });
-  }
+    let memories: { content: string; date: string }[] = [];
+    try {
+      const recentMemories = await prisma.chatMemory.findMany({
+        where: { emailAccountId },
+        orderBy: { createdAt: "desc" },
+        take: 20,
+        select: { content: true, createdAt: true },
+      });
+      memories = recentMemories.map((m) => ({
+        content: m.content,
+        date: formatUtcDate(m.createdAt),
+      }));
+    } catch (error) {
+      request.logger.warn("Failed to load memories for chat", { error });
+    }
 
-  try {
     const inboxStats = await inboxStatsPromise;
     let seenRulesRevision: number | null = null;
     const assistantRun: AssistantChatRunMetadata = {
@@ -300,6 +354,8 @@ export const POST = withEmailAccount("chat", async (request) => {
       user,
       context,
       chatId: chat.id,
+      supportsInlineEmailCards: data.supportsInlineEmailCards,
+      mailScreen: data.mailView !== undefined,
       chatLastSeenRulesRevision: chat.lastSeenRulesRevision,
       chatHasHistory,
       memories,
@@ -314,88 +370,130 @@ export const POST = withEmailAccount("chat", async (request) => {
         assistantRun.provider = resolvedModel.provider;
         assistantRun.modelName = resolvedModel.modelName ?? null;
       },
-      onStepFinish: (step) => {
+      onStepEnd: (step) => {
         assistantRun.stepCount += 1;
         assistantRun.toolCallCount += step.toolCalls.length;
       },
-      onFinish: (result) => {
+      onEnd: (result) => {
         assistantRun.finishReason = result.finishReason;
       },
+      abortSignal: chatRun.abortSignal,
       logger: runLogger,
     });
 
+    const handleRunError = (error: unknown) => {
+      runLogger.error("Assistant chat run failed", { error });
+      captureException(error, { extra: { chatId: chat.id } });
+      return RUN_FAILED_NOTICE;
+    };
+
     const stream = createUIMessageStream({
+      generateId: () => streamId,
+      onError: handleRunError,
       execute: async ({ writer }) => {
         let responseMessage: UIMessage | null = null;
+        let runFailed = false;
 
         for await (const chunk of result.toUIMessageStream({
           sendFinish: false,
-          onFinish: ({ responseMessage: finishedResponseMessage }) => {
+          onError: handleRunError,
+          onEnd: ({ responseMessage: finishedResponseMessage }) => {
             responseMessage = finishedResponseMessage;
           },
         })) {
+          // The client treats an error chunk as an unsent message, but the
+          // user message is already saved, so the failure is shown as a reply.
+          if (chunk.type === "error") {
+            runFailed = true;
+            continue;
+          }
           writer.write(chunk);
         }
 
-        const warning = getToolFailureWarning(responseMessage);
-        if (!warning) return;
-
-        runLogger.warn("Assistant chat completed with tool failures");
-
-        const warningPartId = crypto.randomUUID();
-        writer.write({ type: "text-start", id: warningPartId });
-        writer.write({
-          type: "text-delta",
-          id: warningPartId,
-          delta: `\n\n${warning}`,
-        });
-        writer.write({ type: "text-end", id: warningPartId });
-      },
-      onFinish: async ({ messages }) => {
-        assistantRun.visibleTextProduced = hasVisibleAssistantText(messages);
-        const persistableMessages = messages.filter(
-          isPersistableAssistantMessage,
+        assistantRun.visibleTextProduced = hasVisibleAssistantText(
+          responseMessage ? [responseMessage] : [],
         );
 
-        if (persistableMessages.length < messages.length) {
-          runLogger.error("Skipping empty assistant chat messages", {
-            skippedCount: messages.length - persistableMessages.length,
+        if (chatRun.abortSignal.aborted) return;
+
+        const notice =
+          runFailed || !hasAssistantReply(responseMessage)
+            ? RUN_FAILED_NOTICE
+            : getToolFailureWarning(responseMessage);
+        if (!notice) return;
+
+        if (notice === RUN_FAILED_NOTICE) {
+          runLogger.warn("Assistant chat run ended without a reply", {
+            runFailed,
           });
+        } else {
+          runLogger.warn("Assistant chat completed with tool failures");
         }
 
-        let insertedMessageCount = 0;
-        if (persistableMessages.length > 0) {
-          const result = await saveChatMessages(
-            persistableMessages,
-            chat.id,
-            runLogger,
-            assistantRun,
-          );
-          insertedMessageCount = result.count;
-        }
-
-        if (seenRulesRevision != null) {
-          await saveLastSeenRulesRevision({
-            chatId: chat.id,
-            rulesRevision: seenRulesRevision,
-            logger: runLogger,
-          });
-        }
-
-        runLogger.info("Assistant chat run completed", {
-          provider: assistantRun.provider,
-          modelName: assistantRun.modelName,
-          pipelineVersion: assistantRun.pipelineVersion,
-          deploymentCommit: assistantRun.deploymentCommit,
-          finishReason: assistantRun.finishReason,
-          stepCount: assistantRun.stepCount,
-          toolCallCount: assistantRun.toolCallCount,
-          visibleTextProduced: assistantRun.visibleTextProduced,
-          assistantMessageCount: messages.filter(
-            (message) => message.role === "assistant",
-          ).length,
-          insertedMessageCount,
+        const noticePartId = crypto.randomUUID();
+        writer.write({ type: "text-start", id: noticePartId });
+        writer.write({
+          type: "text-delta",
+          id: noticePartId,
+          delta: `\n\n${notice}`,
         });
+        writer.write({ type: "text-end", id: noticePartId });
+      },
+      onEnd: async ({ messages: endMessages, isAborted }) => {
+        try {
+          // A stopped reply is saved as it stood, minus tool calls that never
+          // got a result, which would otherwise show as running forever.
+          const messages = isAborted
+            ? endMessages.map(removeIncompleteToolParts)
+            : endMessages;
+          const persistableMessages = messages.filter(
+            isPersistableAssistantMessage,
+          );
+
+          if (persistableMessages.length < messages.length) {
+            runLogger.error("Skipping empty assistant chat messages", {
+              skippedCount: messages.length - persistableMessages.length,
+            });
+          }
+
+          let insertedMessageCount = 0;
+          if (persistableMessages.length > 0) {
+            const result = await saveChatMessages(
+              persistableMessages,
+              chat.id,
+              runLogger,
+              assistantRun,
+            );
+            insertedMessageCount = result.count;
+          }
+
+          if (seenRulesRevision != null) {
+            await saveLastSeenRulesRevision({
+              chatId: chat.id,
+              rulesRevision: seenRulesRevision,
+              logger: runLogger,
+            });
+          }
+
+          runLogger.info("Assistant chat run completed", {
+            provider: assistantRun.provider,
+            modelName: assistantRun.modelName,
+            pipelineVersion: assistantRun.pipelineVersion,
+            deploymentCommit: assistantRun.deploymentCommit,
+            finishReason: assistantRun.finishReason,
+            stepCount: assistantRun.stepCount,
+            toolCallCount: assistantRun.toolCallCount,
+            visibleTextProduced: assistantRun.visibleTextProduced,
+            stopped: isAborted,
+            assistantMessageCount: messages.filter(
+              (message) => message.role === "assistant",
+            ).length,
+            insertedMessageCount,
+          });
+        } finally {
+          chatRun.end();
+          await clearActiveStream({ chatId: chat.id, streamId });
+        }
 
         await flushLoggerSafely(runLogger, {
           action: "assistant-chat",
@@ -404,8 +502,29 @@ export const POST = withEmailAccount("chat", async (request) => {
       },
     });
 
-    return createUIMessageStreamResponse({ stream });
+    const streamContext = getChatStreamContext();
+    return createUIMessageStreamResponse({
+      stream,
+      // The run keeps going if the client disconnects, so its reply is still
+      // saved; with Redis the stream is also kept for the client to resume.
+      consumeSseStream: ({ stream: sseStream }) => {
+        if (!streamContext) {
+          consumeStream({ stream: sseStream });
+          return;
+        }
+        streamContext
+          .createNewResumableStream(streamId, () => sseStream)
+          .catch((error) => {
+            runLogger.error("Failed to create resumable chat stream", {
+              error,
+            });
+            consumeStream({ stream: sseStream });
+          });
+      },
+    });
   } catch (error) {
+    chatRun.end();
+    await clearActiveStream({ chatId: chat.id, streamId });
     runLogger.error("Error in assistant chat", { error });
     await flushLoggerSafely(runLogger, {
       action: "assistant-chat",
@@ -433,6 +552,7 @@ async function createNewChat({
       include: {
         messages: { orderBy: { createdAt: "asc" } },
         compactions: { orderBy: { createdAt: "desc" }, take: 1 },
+        actionTotals: { select: { action: true, count: true } },
       },
     });
     logger.info("New chat created", { chatId: newChat.id, emailAccountId });
@@ -449,6 +569,7 @@ async function getChatWithCompactions(chatId: string) {
     include: {
       messages: { orderBy: { createdAt: "asc" } },
       compactions: { orderBy: { createdAt: "desc" }, take: 1 },
+      actionTotals: { select: { action: true, count: true } },
     },
   });
 }
@@ -506,7 +627,7 @@ function buildHiddenInlineActionMessage(
 
   return {
     id: crypto.randomUUID(),
-    role: "system" as const,
+    role: "user" as const,
     parts: [{ type: "text" as const, text }],
   } satisfies UIMessage;
 }
@@ -524,9 +645,19 @@ function hasRenderableAssistantResponse(
   if (!parts?.length) return false;
 
   return parts.some((part) => {
+    if (part.type === "step-start") return false;
     if (part.type !== "text") return true;
     return part.text.trim().length > 0;
   });
+}
+
+// Reasoning alone is not an answer; tool results show as cards.
+function hasAssistantReply(message: UIMessage | null) {
+  return !!message?.parts.some(
+    (part) =>
+      (part.type === "text" && part.text.trim().length > 0) ||
+      "toolCallId" in part,
+  );
 }
 
 function hasVisibleAssistantText(messages: UIMessage[]) {
@@ -537,6 +668,28 @@ function hasVisibleAssistantText(messages: UIMessage[]) {
         (part) => part.type === "text" && part.text.trim().length > 0,
       ),
   );
+}
+
+// The stored message where the kept history starts, so the next run replays
+// exactly what the summary left out.
+function getCompactionBoundary({
+  storedMessages,
+  keptStoredUserMessageCount,
+  newMessageCreatedAt,
+}: {
+  storedMessages: { role: string; createdAt: Date }[];
+  keptStoredUserMessageCount: number;
+  newMessageCreatedAt: Date;
+}) {
+  if (keptStoredUserMessageCount <= 0) return newMessageCreatedAt;
+
+  let remaining = keptStoredUserMessageCount;
+  for (let index = storedMessages.length - 1; index >= 0; index--) {
+    if (storedMessages[index].role !== "user") continue;
+    remaining--;
+    if (remaining === 0) return storedMessages[index].createdAt;
+  }
+  return storedMessages[0]?.createdAt ?? newMessageCreatedAt;
 }
 
 function getToolCallIdsFromUiParts(parts: UIMessage["parts"] | undefined) {
@@ -576,4 +729,25 @@ function getInvalidChatRequestMetadata(value: unknown) {
     },
     { attachmentCount: 0, textLength: 0 },
   );
+}
+
+function removeIncompleteToolParts(message: UIMessage): UIMessage {
+  return {
+    ...message,
+    parts: message.parts.filter(
+      (part) =>
+        !(
+          "toolCallId" in part &&
+          (part.state === "input-streaming" || part.state === "input-available")
+        ),
+    ),
+  };
+}
+
+async function convertChatHistoryToModelMessages(messages: UIMessage[]) {
+  // Rebuilt context can invalidate the signatures on previous turns' reasoning.
+  return pruneMessages({
+    messages: await convertToModelMessages(messages),
+    reasoning: "all",
+  });
 }

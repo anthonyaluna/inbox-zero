@@ -9,72 +9,113 @@ import {
 import { ActionType, SystemType } from "@/generated/prisma/enums";
 
 describe("getVisibleOnboardingStepKeys", () => {
-  it("returns the full onboarding flow when optional steps are available", () => {
+  it("introduces the product before asking anything, then sets up the AI", () => {
     expect(
       getVisibleOnboardingStepKeys({
-        canInviteTeam: true,
         autoDraftDisabled: false,
+        emailAppEnabled: true,
+        mailAppEnabled: true,
+        signupIntent: null,
       }),
     ).toEqual([
+      STEP_KEYS.WELCOME,
       STEP_KEYS.EMAILS_SORTED,
       STEP_KEYS.CHAT,
       STEP_KEYS.DRAFT_REPLIES,
       STEP_KEYS.BULK_UNSUBSCRIBE,
+      STEP_KEYS.EMAIL_APP,
+      STEP_KEYS.INTENT,
       STEP_KEYS.WHO,
       STEP_KEYS.COMPANY_SIZE,
       STEP_KEYS.HOW_YOU_HEARD,
       STEP_KEYS.LABELS,
       STEP_KEYS.DRAFT,
       STEP_KEYS.CUSTOM_RULES,
-      STEP_KEYS.INVITE_TEAM,
       STEP_KEYS.INBOX_PROCESSED,
     ]);
   });
 
-  it("filters steps that are not available in the current context", () => {
-    expect(
-      getVisibleOnboardingStepKeys({
-        canInviteTeam: false,
-        autoDraftDisabled: true,
-      }),
-    ).toEqual([
-      STEP_KEYS.EMAILS_SORTED,
-      STEP_KEYS.CHAT,
-      STEP_KEYS.BULK_UNSUBSCRIBE,
+  it.each([
+    "AI_ASSISTANT",
+    "BOTH",
+  ] as const)("continues into the AI setup for %s", (signupIntent) => {
+    const stepKeys = getVisibleOnboardingStepKeys({
+      autoDraftDisabled: false,
+      emailAppEnabled: true,
+      mailAppEnabled: true,
+      signupIntent,
+    });
+    expect(stepKeys.at(-1)).toBe(STEP_KEYS.INBOX_PROCESSED);
+  });
+
+  it("ends email-app users at the survey, without the AI setup", () => {
+    const stepKeys = getVisibleOnboardingStepKeys({
+      autoDraftDisabled: false,
+      emailAppEnabled: true,
+      mailAppEnabled: true,
+      signupIntent: "MAIL_CLIENT",
+    });
+    expect(stepKeys.slice(stepKeys.indexOf(STEP_KEYS.INTENT))).toEqual([
+      STEP_KEYS.INTENT,
       STEP_KEYS.WHO,
       STEP_KEYS.COMPANY_SIZE,
       STEP_KEYS.HOW_YOU_HEARD,
-      STEP_KEYS.LABELS,
-      STEP_KEYS.CUSTOM_RULES,
-      STEP_KEYS.INBOX_PROCESSED,
     ]);
   });
 
-  it("filters sales survey steps for self-hosted deployments", () => {
+  it("hides draft steps when auto-drafting is off", () => {
+    const stepKeys = getVisibleOnboardingStepKeys({
+      autoDraftDisabled: true,
+      emailAppEnabled: true,
+      mailAppEnabled: true,
+      signupIntent: "AI_ASSISTANT",
+    });
+    expect(stepKeys).not.toContain(STEP_KEYS.DRAFT_REPLIES);
+    expect(stepKeys).not.toContain(STEP_KEYS.DRAFT);
+  });
+
+  it("hides the email app pitch when sending email is disabled", () => {
     expect(
       getVisibleOnboardingStepKeys({
-        canInviteTeam: true,
         autoDraftDisabled: false,
-        isSelfHosted: true,
+        emailAppEnabled: false,
+        mailAppEnabled: true,
+        signupIntent: "BOTH",
       }),
-    ).toEqual([
-      STEP_KEYS.EMAILS_SORTED,
-      STEP_KEYS.CHAT,
-      STEP_KEYS.DRAFT_REPLIES,
-      STEP_KEYS.BULK_UNSUBSCRIBE,
-      STEP_KEYS.LABELS,
-      STEP_KEYS.DRAFT,
-      STEP_KEYS.CUSTOM_RULES,
-      STEP_KEYS.INVITE_TEAM,
-      STEP_KEYS.INBOX_PROCESSED,
-    ]);
+    ).not.toContain(STEP_KEYS.EMAIL_APP);
+  });
+
+  it("skips the email app and the intent question when the email app is off", () => {
+    const stepKeys = getVisibleOnboardingStepKeys({
+      autoDraftDisabled: false,
+      emailAppEnabled: true,
+      mailAppEnabled: false,
+      signupIntent: "MAIL_CLIENT",
+    });
+    expect(stepKeys).not.toContain(STEP_KEYS.EMAIL_APP);
+    expect(stepKeys).not.toContain(STEP_KEYS.INTENT);
+    expect(stepKeys.at(-1)).toBe(STEP_KEYS.INBOX_PROCESSED);
+  });
+
+  it("skips the survey on self-hosted deployments", () => {
+    const stepKeys = getVisibleOnboardingStepKeys({
+      autoDraftDisabled: false,
+      emailAppEnabled: true,
+      mailAppEnabled: true,
+      isSelfHosted: true,
+      signupIntent: "MAIL_CLIENT",
+    });
+    expect(stepKeys.at(-1)).toBe(STEP_KEYS.INTENT);
+    expect(stepKeys).not.toContain(STEP_KEYS.WHO);
   });
 });
 
 describe("getOnboardingStepIndex", () => {
   const stepKeys = getVisibleOnboardingStepKeys({
-    canInviteTeam: false,
     autoDraftDisabled: false,
+    emailAppEnabled: true,
+    mailAppEnabled: true,
+    signupIntent: null,
   });
 
   it("resolves descriptive step keys directly", () => {
@@ -95,6 +136,12 @@ describe("getOnboardingStepIndex", () => {
     );
   });
 
+  it("sends the removed team step's numeric link to the final step", () => {
+    expect(getOnboardingStepIndex("12", stepKeys)).toBe(
+      stepKeys.indexOf(STEP_KEYS.INBOX_PROCESSED),
+    );
+  });
+
   it("clamps oversized numeric steps to the last visible step", () => {
     expect(getOnboardingStepIndex("99", stepKeys)).toBe(stepKeys.length - 1);
   });
@@ -104,7 +151,7 @@ describe("getOnboardingStepIndex", () => {
   });
 
   it("falls back to the first visible step for removed step keys", () => {
-    expect(getOnboardingStepIndex("welcome", stepKeys)).toBe(0);
+    expect(getOnboardingStepIndex("inviteTeam", stepKeys)).toBe(0);
   });
 });
 

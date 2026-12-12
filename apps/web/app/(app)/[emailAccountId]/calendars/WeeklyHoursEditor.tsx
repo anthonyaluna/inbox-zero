@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Copy, Plus, X } from "lucide-react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/utils";
 import {
@@ -105,6 +106,7 @@ export function WeeklyHoursEditor({
 }: {
   controller: WeeklyHoursController;
 }) {
+  const { t, i18n } = useLingui();
   const {
     days,
     updateDay,
@@ -117,12 +119,13 @@ export function WeeklyHoursEditor({
   return (
     <div className="space-y-4">
       <div className="rounded-lg border bg-card">
-        {DAY_LABELS.map((dayLabel, dayIndex) => {
+        {DAY_LABELS.map((dayLabelMessage, dayIndex) => {
           const day = days[dayIndex];
+          const dayLabel = i18n._(dayLabelMessage);
           return (
             <div
-              key={dayLabel}
-              className="flex items-start gap-4 border-b px-4 py-3 last:border-b-0"
+              key={dayLabelMessage.id}
+              className="flex flex-col items-start gap-2 border-b px-4 py-3 last:border-b-0 sm:flex-row sm:gap-4"
             >
               <div className="flex w-32 items-center gap-2.5 pt-1.5">
                 <Switch
@@ -137,7 +140,7 @@ export function WeeklyHoursEditor({
                           : day.ranges,
                     })
                   }
-                  aria-label={`Toggle ${dayLabel}`}
+                  aria-label={t`Toggle ${dayLabel}`}
                 />
                 <span
                   className={cn(
@@ -150,10 +153,13 @@ export function WeeklyHoursEditor({
                   {dayLabel}
                 </span>
               </div>
-              <div className="flex flex-1 flex-col gap-2">
+              <div className="flex w-full min-w-0 flex-1 flex-col gap-2 sm:w-auto">
                 {day.enabled ? (
                   day.ranges.map((range, rangeIndex) => (
-                    <div key={rangeIndex} className="flex items-center gap-2">
+                    <div
+                      key={rangeIndex}
+                      className="flex flex-wrap items-center gap-2 sm:flex-nowrap"
+                    >
                       <TimeField
                         value={range.start}
                         onChange={(value) =>
@@ -170,13 +176,13 @@ export function WeeklyHoursEditor({
                       {rangeIndex === 0 ? (
                         <>
                           <IconButton
-                            title="Add another range"
+                            title={t`Add another range`}
                             onClick={() => addRange(dayIndex)}
                           >
                             <Plus className="size-4" />
                           </IconButton>
                           <IconButton
-                            title="Copy to other days"
+                            title={t`Copy to other days`}
                             onClick={() => copyDayToOthers(dayIndex)}
                           >
                             <Copy className="size-3.5" />
@@ -184,7 +190,7 @@ export function WeeklyHoursEditor({
                         </>
                       ) : (
                         <IconButton
-                          title="Remove range"
+                          title={t`Remove range`}
                           onClick={() => removeRange(dayIndex, rangeIndex)}
                         >
                           <X className="size-3.5" />
@@ -194,7 +200,7 @@ export function WeeklyHoursEditor({
                   ))
                 ) : (
                   <div className="flex h-8 items-center text-sm text-muted-foreground">
-                    Unavailable
+                    <Trans>Unavailable</Trans>
                   </div>
                 )}
               </div>
@@ -202,10 +208,6 @@ export function WeeklyHoursEditor({
           );
         })}
       </div>
-
-      <p className="text-xs text-muted-foreground">
-        We hide times where you already have events on your connected calendar.
-      </p>
     </div>
   );
 }
@@ -222,7 +224,7 @@ function TimeField({
       type="time"
       value={value}
       onChange={(event) => onChange(event.target.value)}
-      className="w-[110px] rounded-md border border-input bg-background px-2.5 py-1.5 text-center text-sm tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="w-[110px] rounded-md border border-input bg-background px-2.5 py-1.5 text-center text-sm tabular-nums outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
     />
   );
 }

@@ -1,7 +1,11 @@
-import { deleteEmails } from "./archive-queue";
 import { createSenderQueue } from "./sender-queue";
 
-const { addToQueue, useSenderStatus } = createSenderQueue(deleteEmails);
+// Deleting a sender removes all of their mail, not just what is still in the inbox.
+const { addToQueue, clearStatuses, useSenderStatus } = createSenderQueue(
+  () => ({ kind: "trash" }),
+  { inboxOnly: false },
+);
 
 export const addToDeleteSenderQueue = addToQueue;
 export const useDeleteSenderStatus = useSenderStatus;
+export const clearDeleteSenderStatuses = clearStatuses;

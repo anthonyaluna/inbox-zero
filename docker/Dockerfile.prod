@@ -4,23 +4,39 @@ FROM node:24-alpine AS builder
 WORKDIR /app
 
 RUN apk add --no-cache openssl
-RUN npm install -g pnpm@11.0.9
+RUN npm install -g pnpm@12.18.0
 RUN pnpm config set store-dir /app/.pnpm-store
+# Hoisted node_modules so Turbopack resolves packages from the workspace instead
+# of following pnpm store symlinks outside package peer dependency boundaries.
+# Set as env, not an install flag: pnpm exec verifies deps against the current
+# config before running, and a linker mismatch triggers a reinstall into the
+# global virtual store that fails with cross-device symlink errors.
+ENV pnpm_config_node_linker=hoisted
 
 # Docker build layers are non-interactive; let pnpm handle module purges without a TTY.
 ENV CI=true
 
 # Copy lockfiles/workspace manifests for better caching
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc* ./
+COPY patches ./patches
 COPY apps/web/package.json apps/web/package.json
+# Lockfile plumbing only; Electron and the unsubscribe worker are not installed.
+COPY apps/desktop/package.json apps/desktop/package.json
 COPY apps/worker/package.json apps/worker/package.json
+COPY apps/unsubscribe-worker/package.json apps/unsubscribe-worker/package.json
 COPY apps/image-proxy/package.json apps/image-proxy/package.json
 COPY apps/image-proxy-aws/package.json apps/image-proxy-aws/package.json
 COPY packages/api/package.json packages/api/package.json
 COPY packages/cli/package.json packages/cli/package.json
+COPY packages/email-editor/package.json packages/email-editor/package.json
+COPY packages/mail-core/package.json packages/mail-core/package.json
+COPY packages/mail-sqlite/package.json packages/mail-sqlite/package.json
+COPY packages/mail-react/package.json packages/mail-react/package.json
+COPY packages/mail-ui/package.json packages/mail-ui/package.json
 COPY packages/image-proxy/package.json packages/image-proxy/package.json
+COPY packages/network/package.json packages/network/package.json
 COPY packages/loops/package.json packages/loops/package.json
-COPY packages/resend/package.json packages/resend/package.json
+COPY packages/transactional-email/package.json packages/transactional-email/package.json
 COPY packages/scheduling/package.json packages/scheduling/package.json
 COPY packages/tinybird/package.json packages/tinybird/package.json
 COPY packages/tinybird-ai-analytics/package.json packages/tinybird-ai-analytics/package.json
@@ -30,11 +46,11 @@ COPY packages/tsconfig/package.json packages/tsconfig/package.json
 COPY apps/web/prisma/schema.prisma apps/web/prisma/schema.prisma
 # Copy postinstall script
 COPY clone-marketing.sh clone-marketing.sh
+COPY scripts/pnpm-install-without-desktop.sh scripts/pnpm-install-without-desktop.sh
 
-# Install deps with a hoisted node_modules layout so Turbopack resolves packages
-# from the workspace instead of following pnpm store symlinks outside package
-# peer dependency boundaries.
-RUN pnpm install --frozen-lockfile --prefer-offline --config.node-linker=hoisted
+# Skip @inboxzero/desktop so the image does not download Electron.
+RUN chmod +x scripts/pnpm-install-without-desktop.sh \
+ && ./scripts/pnpm-install-without-desktop.sh --frozen-lockfile --prefer-offline
 
  # Copy the full repo
 COPY . .
@@ -43,26 +59,39 @@ COPY . .
 ENV NODE_ENV=production
 # Increase V8 heap for the production build.
 ENV NODE_OPTIONS=--max_old_space_size=8192
+# Typechecking is covered by the Build Check workflow. Skipping it here
+# keeps peak RAM down so Depot workers do not OOM during next build.
+ENV SKIP_TYPE_CHECK=true
 ARG NEXT_PUBLIC_BASE_URL="http://NEXT_PUBLIC_BASE_URL_PLACEHOLDER"
 ENV NEXT_PUBLIC_BASE_URL=${NEXT_PUBLIC_BASE_URL}
 ARG NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS="NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS_PLACEHOLDER"
 ENV NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS=${NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS}
 ARG NEXT_PUBLIC_EMAIL_SEND_ENABLED="NEXT_PUBLIC_EMAIL_SEND_ENABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_EMAIL_SEND_ENABLED=${NEXT_PUBLIC_EMAIL_SEND_ENABLED}
+ARG NEXT_PUBLIC_MAIL_APP_ENABLED="NEXT_PUBLIC_MAIL_APP_ENABLED_PLACEHOLDER"
+ENV NEXT_PUBLIC_MAIL_APP_ENABLED=${NEXT_PUBLIC_MAIL_APP_ENABLED}
 ARG NEXT_PUBLIC_SELF_HOSTED_LOGIN_FOOTER_TEXT="NEXT_PUBLIC_SELF_HOSTED_LOGIN_FOOTER_TEXT_PLACEHOLDER"
 ENV NEXT_PUBLIC_SELF_HOSTED_LOGIN_FOOTER_TEXT=${NEXT_PUBLIC_SELF_HOSTED_LOGIN_FOOTER_TEXT}
 ARG NEXT_PUBLIC_CLEANER_ENABLED="NEXT_PUBLIC_CLEANER_ENABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_CLEANER_ENABLED=${NEXT_PUBLIC_CLEANER_ENABLED}
+ARG NEXT_PUBLIC_FOLLOW_UP_REMINDERS_ENABLED="NEXT_PUBLIC_FOLLOW_UP_REMINDERS_ENABLED_PLACEHOLDER"
+ENV NEXT_PUBLIC_FOLLOW_UP_REMINDERS_ENABLED=${NEXT_PUBLIC_FOLLOW_UP_REMINDERS_ENABLED}
 ARG NEXT_PUBLIC_AUTO_DRAFT_DISABLED="NEXT_PUBLIC_AUTO_DRAFT_DISABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_AUTO_DRAFT_DISABLED=${NEXT_PUBLIC_AUTO_DRAFT_DISABLED}
 ARG NEXT_PUBLIC_MEETING_BRIEFS_ENABLED="NEXT_PUBLIC_MEETING_BRIEFS_ENABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_MEETING_BRIEFS_ENABLED=${NEXT_PUBLIC_MEETING_BRIEFS_ENABLED}
 ARG NEXT_PUBLIC_INTEGRATIONS_ENABLED="NEXT_PUBLIC_INTEGRATIONS_ENABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_INTEGRATIONS_ENABLED=${NEXT_PUBLIC_INTEGRATIONS_ENABLED}
+ARG NEXT_PUBLIC_BOOKING_LINKS_ENABLED="NEXT_PUBLIC_BOOKING_LINKS_ENABLED_PLACEHOLDER"
+ENV NEXT_PUBLIC_BOOKING_LINKS_ENABLED=${NEXT_PUBLIC_BOOKING_LINKS_ENABLED}
+ARG NEXT_PUBLIC_SMART_FILING_ENABLED="NEXT_PUBLIC_SMART_FILING_ENABLED_PLACEHOLDER"
+ENV NEXT_PUBLIC_SMART_FILING_ENABLED=${NEXT_PUBLIC_SMART_FILING_ENABLED}
 ARG NEXT_PUBLIC_DIGEST_ENABLED="NEXT_PUBLIC_DIGEST_ENABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_DIGEST_ENABLED=${NEXT_PUBLIC_DIGEST_ENABLED}
 ARG NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED="NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED=${NEXT_PUBLIC_WEBHOOK_ACTION_ENABLED}
+ARG NEXT_PUBLIC_EXTERNAL_API_ENABLED="NEXT_PUBLIC_EXTERNAL_API_ENABLED_PLACEHOLDER"
+ENV NEXT_PUBLIC_EXTERNAL_API_ENABLED=${NEXT_PUBLIC_EXTERNAL_API_ENABLED}
 ARG NEXT_PUBLIC_AI_MODEL_SETTINGS_DISABLED="NEXT_PUBLIC_AI_MODEL_SETTINGS_DISABLED_PLACEHOLDER"
 ENV NEXT_PUBLIC_AI_MODEL_SETTINGS_DISABLED=${NEXT_PUBLIC_AI_MODEL_SETTINGS_DISABLED}
 
@@ -80,8 +109,8 @@ ENV GOOGLE_PUBSUB_VERIFICATION_TOKEN="dummy_pubsub_token_for_build"
 ENV DEFAULT_LLMS="anthropic:claude-sonnet-4-6"
 ENV INTERNAL_API_KEY="dummy_apikey_for_build_only"
 ENV API_KEY_SALT="dummy_salt_for_build_only"
-ENV UPSTASH_REDIS_URL="http://dummy-redis-for-build:6379"
-ENV UPSTASH_REDIS_TOKEN="dummy_redis_token_for_build"
+ENV REDIS_HTTP_URL="http://dummy-redis-for-build:6379"
+ENV REDIS_HTTP_TOKEN="dummy_redis_token_for_build"
 ENV REDIS_URL="redis://dummy:dummy@dummy:6379"
 ENV QSTASH_TOKEN="dummy_qstash_token_for_build"
 ENV QSTASH_CURRENT_SIGNING_KEY="dummy_qstash_curr_key_for_build"
@@ -92,27 +121,17 @@ RUN rm -f /app/apps/web/.env && touch /app/apps/web/.env
 
 RUN npx prisma generate --schema=apps/web/prisma/schema.prisma
 
+# Legacy deploy reports the @sqlite.org/sqlite-wasm patch as unused. That patch
+# only touches browser worker code, which next build has already bundled.
 RUN cd /app/apps/web \
+ && pnpm exec lingui extract-template \
  && pnpm exec next build \
  && pnpm exec serwist build serwist.config.mjs \
  && cd /app \
+ && export pnpm_config_allow_unused_patches=true \
  && pnpm --filter inbox-zero-ai deploy --legacy --prod /tmp/apps/web \
  && pnpm --filter @inboxzero/worker deploy --legacy --prod /tmp/apps/worker \
  && rm -rf apps/web/.next/cache
-
-# Tracing resolves meriyah through the `require` condition and ships only
-# dist/meriyah.cjs, but @sentry/nextjs imports it as ESM at runtime. Kept narrow
-# on purpose; tracing omits files by design. outputFileTracingIncludes does not
-# work here, Turbopack builds skip collect-build-traces.
-RUN set -eux; \
-    src=/app/node_modules/meriyah/dist; \
-    test -f "$src/meriyah.mjs"; \
-    found=0; \
-    for d in $(find /app/apps/web/.next/standalone -type d -path '*/node_modules/meriyah/dist'); do \
-        cp "$src/meriyah.mjs" "$src/meriyah.min.mjs" "$d/"; \
-        found=$((found + 1)); \
-    done; \
-    test "$found" -gt 0
 
 RUN rm -f /app/apps/web/.env /app/apps/web/.next/standalone/apps/web/.env
 
@@ -140,8 +159,11 @@ RUN test -f apps/web/server.js \
 COPY docker/scripts /app/docker/scripts
 RUN chmod +x /app/docker/scripts/*.sh
 
-# Install Prisma CLI globally for migrations
-RUN npm install -g prisma@7.3.0
+# Install the Prisma CLI for migrations at the app's version so new schema
+# features are understood by `migrate deploy`
+COPY apps/web/package.json /tmp/web-package.json
+RUN npm install -g "prisma@$(node -p "require('/tmp/web-package.json').dependencies.prisma")" \
+ && rm /tmp/web-package.json
 # Set NODE_PATH so prisma/config imports resolve correctly
 ENV NODE_PATH=/usr/local/lib/node_modules
 

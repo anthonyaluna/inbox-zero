@@ -21,12 +21,12 @@ const pricing: Record<PremiumTier, number> = {
   BASIC_ANNUALLY: 8,
   PRO_MONTHLY: 16,
   PRO_ANNUALLY: 10,
-  STARTER_MONTHLY: 20,
-  STARTER_ANNUALLY: 18,
+  STARTER_MONTHLY: 25,
+  STARTER_ANNUALLY: 20,
   PLUS_MONTHLY: 35,
   PLUS_ANNUALLY: 28,
   PROFESSIONAL_MONTHLY: 50,
-  PROFESSIONAL_ANNUALLY: 42,
+  PROFESSIONAL_ANNUALLY: 40,
   COPILOT_MONTHLY: 500,
   LIFETIME: 299,
 };
@@ -46,9 +46,25 @@ export const BRIEF_MY_MEETING_PRICE_ID_MONTHLY =
 export const BRIEF_MY_MEETING_PRICE_ID_ANNUALLY =
   "price_1SjoawKGf8mwZWHnfAeShYhb";
 
-const INCLUDED_EMAIL_ACCOUNT_PRICE_IDS = [
+// Grandfathered Plus and Professional monthly prices, and Plus annual, bill one
+// unit per email account and treat each user's second account as free.
+const LEGACY_INCLUDED_EMAIL_ACCOUNT_PRICE_IDS = [
+  "price_1SzNImKGf8mwZWHnlYWXLNC4",
+  "price_1SzNJEKGf8mwZWHndmH3lYxf",
+  "price_1S5u6NKGf8mwZWHnZCfy4D5n",
+];
+
+// Current prices are graduated in Stripe to match: the first units up to this
+// count cost the plan price, and each further unit costs `getExtraAccountPrice`.
+export const INCLUDED_EMAIL_ACCOUNTS_PER_PERSON = 2;
+
+const PER_PERSON_PRICE_IDS = [
+  env.NEXT_PUBLIC_STRIPE_BUSINESS_MONTHLY_PRICE_ID,
+  env.NEXT_PUBLIC_STRIPE_BUSINESS_ANNUALLY_PRICE_ID,
   env.NEXT_PUBLIC_STRIPE_PLUS_MONTHLY_PRICE_ID,
+  env.NEXT_PUBLIC_STRIPE_PLUS_ANNUALLY_PRICE_ID,
   env.NEXT_PUBLIC_STRIPE_BUSINESS_PLUS_MONTHLY_PRICE_ID,
+  env.NEXT_PUBLIC_STRIPE_BUSINESS_PLUS_ANNUALLY_PRICE_ID,
 ];
 
 const STRIPE_PRICE_ID_CONFIG: Record<
@@ -92,9 +108,11 @@ const STRIPE_PRICE_ID_CONFIG: Record<
   },
   PLUS_MONTHLY: {
     priceId: env.NEXT_PUBLIC_STRIPE_PLUS_MONTHLY_PRICE_ID,
+    oldPriceIds: ["price_1SzNImKGf8mwZWHnlYWXLNC4"],
   },
   PLUS_ANNUALLY: {
     priceId: env.NEXT_PUBLIC_STRIPE_PLUS_ANNUALLY_PRICE_ID,
+    oldPriceIds: ["price_1SzNJEKGf8mwZWHndmH3lYxf"],
   },
   PROFESSIONAL_MONTHLY: {
     priceId: env.NEXT_PUBLIC_STRIPE_BUSINESS_PLUS_MONTHLY_PRICE_ID,
@@ -117,6 +135,16 @@ const STRIPE_PRICE_ID_CONFIG: Record<
 const APPLE_PRODUCT_ID_CONFIG: Partial<Record<PremiumTier, string>> = {
   STARTER_MONTHLY: env.NEXT_PUBLIC_APPLE_IAP_STARTER_MONTHLY_PRODUCT_ID,
   STARTER_ANNUALLY: env.NEXT_PUBLIC_APPLE_IAP_STARTER_ANNUALLY_PRODUCT_ID,
+};
+
+/**
+ * App Store products sold by the native iOS app. Both grant the `pro`
+ * Superwall entitlement, which is the Starter tier (the same tier Stripe's
+ * business prices and Lemon's business variants map to).
+ */
+const APPLE_STARTER_PRODUCT_IDS: Record<string, PremiumTier> = {
+  "com.getinboxzero.starter.monthly.v2": "STARTER_MONTHLY",
+  "com.getinboxzero.starter.annual.v2": "STARTER_ANNUALLY",
 };
 
 export function getStripeSubscriptionTier({
@@ -142,12 +170,87 @@ export function getStripePriceId({
   return STRIPE_PRICE_ID_CONFIG[tier]?.priceId ?? null;
 }
 
-export function hasIncludedEmailAccountsStripePriceId(
+/**
+ * How a Stripe price turns email accounts into a subscription quantity.
+ * - `per_person`: the current graduated prices. The first 2 units cost the
+ *   full plan price and each further unit costs half, so each person pays in
+ *   full with 2 email accounts included.
+ * - `legacy_included`: one unit per account, minus each user's second account.
+ * - `per_account`: one unit per account.
+ */
+export function getStripeSeatModel(
   priceId: string | null | undefined,
-): boolean {
-  if (!priceId) return false;
+): "per_person" | "legacy_included" | "per_account" {
+  if (!priceId) return "per_account";
+  if (LEGACY_INCLUDED_EMAIL_ACCOUNT_PRICE_IDS.includes(priceId)) {
+    return "legacy_included";
+  }
+  // A legacy price can still be the configured price until the env var moves
+  // to its replacement, and must keep billing per account until then.
+  const isLegacyPrice = Object.values(STRIPE_PRICE_ID_CONFIG).some((config) =>
+    config.oldPriceIds?.includes(priceId),
+  );
+  if (PER_PERSON_PRICE_IDS.includes(priceId) && !isLegacyPrice) {
+    return "per_person";
+  }
+  return "per_account";
+}
 
-  return INCLUDED_EMAIL_ACCOUNT_PRICE_IDS?.includes(priceId) ?? false;
+/** List price in cents for a per-person price, which has no unit amount. */
+export function getStripePerPersonAmount({
+  priceId,
+  quantity,
+}: {
+  priceId: string;
+  quantity: number;
+}): number | undefined {
+  if (getStripeSeatModel(priceId) !== "per_person") return;
+  const tier = getStripeSubscriptionTier({ priceId });
+  if (!tier) return;
+
+  const months = tier.endsWith("_ANNUALLY") ? 12 : 1;
+  const planAmount = pricing[tier] * months * 100;
+  const extraUnits = Math.max(0, quantity - INCLUDED_EMAIL_ACCOUNTS_PER_PERSON);
+  return planAmount + extraUnits * getExtraAccountPrice(planAmount);
+}
+
+export function getExtraAccountPrice(planPrice: number): number {
+  return planPrice / 2;
+}
+
+export function getAddAccountBillingText(
+  premium:
+    | {
+        tier: PremiumTier | null | undefined;
+        stripePriceId: string | null | undefined;
+      }
+    | null
+    | undefined,
+): string {
+  const seatModel = getStripeSeatModel(premium?.stripePriceId);
+
+  if (seatModel === "per_person" && premium?.tier) {
+    const extraAccountPrice = formatPrice(
+      getExtraAccountPrice(pricing[premium.tier]),
+    );
+    const cadence = premium.tier.endsWith("_ANNUALLY")
+      ? "/mo, billed annually"
+      : "/mo";
+    return `Your plan includes ${INCLUDED_EMAIL_ACCOUNTS_PER_PERSON} email accounts. Each extra account is ${extraAccountPrice}${cadence}.`;
+  }
+  if (seatModel === "legacy_included") {
+    return "Your plan includes 2 email accounts. Each extra account is billed at your plan's per-account price.";
+  }
+  return "You will be billed for each account.";
+}
+
+export function formatPrice(amount: number): string {
+  const cents = amount * 100;
+  // Fractions of a cent come from spreading an annual price over 12 months.
+  if (Math.abs(cents - Math.round(cents)) > 1e-6) {
+    return `$${Math.round(amount)}`;
+  }
+  return Number.isInteger(amount) ? `$${amount}` : `$${amount.toFixed(2)}`;
 }
 
 export function getAppleSubscriptionTier({
@@ -155,6 +258,9 @@ export function getAppleSubscriptionTier({
 }: {
   productId: string;
 }): PremiumTier | null {
+  const starterTier = APPLE_STARTER_PRODUCT_IDS[productId];
+  if (starterTier) return starterTier;
+
   for (const [tier, configuredProductId] of Object.entries(
     APPLE_PRODUCT_ID_CONFIG,
   )) {
@@ -299,9 +405,9 @@ const plusTier: Tier = {
       text: "Everything in Starter, plus:",
     },
     {
-      text: "2 email accounts included per user",
+      text: "AI meeting notetaker",
       tooltip:
-        "Each user gets 2 email accounts included. Additional email accounts are billed at the standard per-seat rate.",
+        "A notetaker joins your video calls and turns them into transcripts, summaries, recap emails, and follow-up drafts.",
     },
     {
       text: "Slack integration",
@@ -398,7 +504,7 @@ const enterpriseTier: Tier = {
     },
   ],
   cta: "Speak to sales",
-  ctaLink: "https://go.getinboxzero.com/sales",
+  ctaLink: "https://www.getinboxzero.com/sales",
   mostPopular: false,
 };
 

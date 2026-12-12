@@ -1,7 +1,7 @@
 "use client";
 
+import { Trans } from "@lingui/react/macro";
 import { useAccount } from "@/providers/EmailAccountProvider";
-import { useState } from "react";
 import { MicIcon } from "lucide-react";
 import { ListCard } from "@/components/ListCard";
 import { LoadingContent } from "@/components/LoadingContent";
@@ -14,18 +14,22 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
-import { MeetingDetail } from "@/app/(app)/[emailAccountId]/meetings/MeetingDetail";
 import { MeetingListItem } from "@/app/(app)/[emailAccountId]/meetings/MeetingListItem";
 import { useMeetingRecorderMeetings } from "@/hooks/useMeetingRecorder";
 
-export function MeetingsList() {
+export function MeetingsList({
+  onOpenMeeting,
+}: {
+  onOpenMeeting: (meetingId: string) => void;
+}) {
   const { emailAccountId } = useAccount();
   const { data, isLoading, error } = useMeetingRecorderMeetings(emailAccountId);
-  const [openMeetingId, setOpenMeetingId] = useState<string | null>(null);
 
   return (
     <div>
-      <TypographyH3>Recorded</TypographyH3>
+      <TypographyH3>
+        <Trans>Recorded</Trans>
+      </TypographyH3>
 
       <LoadingContent
         loading={isLoading}
@@ -38,7 +42,9 @@ export function MeetingsList() {
               <EmptyMedia variant="icon">
                 <MicIcon />
               </EmptyMedia>
-              <EmptyTitle>No meetings recorded yet</EmptyTitle>
+              <EmptyTitle>
+                <Trans>No meetings recorded yet</Trans>
+              </EmptyTitle>
             </EmptyHeader>
           </Empty>
         ) : (
@@ -51,21 +57,18 @@ export function MeetingsList() {
                 endTime={meeting.endTime}
                 status={meeting.recording?.status}
                 failureReason={meeting.recording?.failureReason}
-                onClick={() => setOpenMeetingId(meeting.id)}
+                onClick={() => onOpenMeeting(meeting.id)}
               >
                 {meeting.followUpDraftId && (
-                  <Badge variant="secondary">Draft ready</Badge>
+                  <Badge variant="secondary">
+                    <Trans>Draft ready</Trans>
+                  </Badge>
                 )}
               </MeetingListItem>
             ))}
           </ListCard>
         )}
       </LoadingContent>
-
-      <MeetingDetail
-        meetingId={openMeetingId}
-        onClose={() => setOpenMeetingId(null)}
-      />
     </div>
   );
 }

@@ -1,22 +1,28 @@
 import { z } from "zod";
+import { env } from "@/env";
 import type { EmailAccountWithAI } from "@/utils/llms/types";
 import type { Group, GroupItem, Rule } from "@/generated/prisma/client";
 import { GroupItemType } from "@/generated/prisma/enums";
 import prisma from "@/utils/prisma";
 import { DEFAULT_COLD_EMAIL_PROMPT } from "@/utils/cold-email/prompt";
 import { stringifyEmail } from "@/utils/stringify-email";
-import { createScopedLogger } from "@/utils/logger";
+import type { Logger } from "@/utils/logger";
 import type { EmailForLLM } from "@/utils/types";
 import type { EmailProvider } from "@/utils/email/types";
 import { getModel, type ModelType } from "@/utils/llms/model";
 import { createGenerateObject } from "@/utils/llms";
 import { extractEmailAddress, isSameOrganization } from "@/utils/email";
+import { isWhitelistedSender } from "@/utils/email/whitelist";
+import { hasUserSentEmail } from "@/utils/cold-email/has-user-sent-email";
 import { hasPriorContactOrAssumeYes } from "@/utils/cold-email/has-prior-contact";
+import { decideColdEmail } from "@/utils/decision-model/cold-email";
+import { runDecisionModelOrFallback } from "@/utils/decision-model/decision-model";
 
 export const COLD_EMAIL_FOLDER_NAME = "Cold Emails";
 
 type ColdEmailBlockerReason =
   | "hasPreviousEmail"
+  | "applicationSender"
   | "ai"
   | "ai-already-labeled"
   | "excluded";
@@ -26,32 +32,41 @@ export type ColdEmailPatternMatch = {
   groupItem: Pick<GroupItem, "id" | "type" | "value" | "exclude">;
 };
 
-export async function isColdEmail({
-  email,
-  emailAccount,
-  provider,
-  modelType,
-  coldEmailRule,
-}: {
-  email: EmailForLLM & { threadId?: string };
-  emailAccount: EmailAccountWithAI;
-  provider: EmailProvider;
-  modelType?: ModelType;
-  coldEmailRule: Pick<Rule, "instructions" | "groupId"> | null;
-}): Promise<{
+type ColdEmailResult = {
   isColdEmail: boolean;
   reason: ColdEmailBlockerReason;
   aiReason?: string | null;
   patternMatch?: ColdEmailPatternMatch;
-}> {
-  const logger = createScopedLogger("ai-cold-email").with({
-    emailAccountId: emailAccount.id,
-    email: emailAccount.email,
-    threadId: email.threadId,
-    messageId: email.id,
-  });
+};
 
+type ColdEmailGuardsInput = {
+  email: EmailForLLM & { threadId?: string };
+  emailAccount: EmailAccountWithAI;
+  provider: EmailProvider;
+  coldEmailRule: Pick<Rule, "instructions" | "groupId"> | null;
+  logger: Logger;
+};
+
+/**
+ * Runs the deterministic cold-email checks (whitelist, same org, learned
+ * patterns, prior contact). Returns null when only the AI check remains.
+ */
+export async function checkColdEmailGuards({
+  email,
+  emailAccount,
+  provider,
+  coldEmailRule,
+  logger,
+}: ColdEmailGuardsInput): Promise<ColdEmailResult | null> {
   logger.info("Checking is cold email");
+
+  if (
+    isWhitelistedSender(email.from, env.RESEND_FROM_EMAIL) ||
+    isWhitelistedSender(email.from, env.WHITELIST_FROM)
+  ) {
+    logger.info("Sender is an application sender");
+    return { isColdEmail: false, reason: "applicationSender" };
+  }
 
   // Nobody at your own company is a cold emailer. Checked here rather than only at the
   // actions, so a colleague is never labelled or archived either.
@@ -74,8 +89,12 @@ export async function isColdEmail({
       where: {
         groupId,
         type: GroupItemType.FROM,
-        value: normalizedFrom,
+        // Learned patterns are stored lowercased, but older rows may not be.
+        value: { equals: normalizedFrom, mode: "insensitive" },
       },
+      // If casing left both a block and an exclusion, the user's
+      // "not a cold email" wins.
+      orderBy: { exclude: "desc" },
       select: {
         id: true,
         type: true,
@@ -86,7 +105,36 @@ export async function isColdEmail({
     });
   }
 
-  if (patternMatch && !patternMatch.exclude) {
+  if (patternMatch?.exclude) {
+    logger.info("Sender explicitly excluded from cold email blocker", {
+      from: email.from,
+    });
+    return { isColdEmail: false, reason: "excluded" };
+  }
+
+  if (patternMatch) {
+    const sender = extractEmailAddress(email.from);
+    if (!sender) return { isColdEmail: false, reason: "hasPreviousEmail" };
+
+    // An old cold-sender pattern must not override correspondence the user initiated.
+    // Checking sent mail preserves blocking for repeated unanswered pitches.
+    try {
+      if (
+        await hasUserSentEmail({
+          provider,
+          emailAccountId: emailAccount.id,
+          sender,
+        })
+      ) {
+        return { isColdEmail: false, reason: "hasPreviousEmail" };
+      }
+    } catch (error) {
+      logger.warn("Assuming prior contact - could not check for sent replies", {
+        error,
+      });
+      return { isColdEmail: false, reason: "hasPreviousEmail" };
+    }
+
     logger.info("Known cold email sender", { from: email.from });
     const { group, ...groupItem } = patternMatch;
     return {
@@ -94,13 +142,6 @@ export async function isColdEmail({
       reason: "ai-already-labeled",
       ...(group ? { patternMatch: { group, groupItem } } : {}),
     };
-  }
-
-  if (patternMatch?.exclude) {
-    logger.info("Sender explicitly excluded from cold email blocker", {
-      from: email.from,
-    });
-    return { isColdEmail: false, reason: "excluded" };
   }
 
   const hasPreviousEmail = await hasPriorContactOrAssumeYes({
@@ -116,7 +157,82 @@ export async function isColdEmail({
     return { isColdEmail: false, reason: "hasPreviousEmail" };
   }
 
-  // run through ai to see if it's a cold email
+  return null;
+}
+
+export async function isColdEmail({
+  email,
+  emailAccount,
+  provider,
+  modelType,
+  coldEmailRule,
+  logger,
+}: ColdEmailGuardsInput & {
+  modelType?: ModelType;
+}): Promise<ColdEmailResult> {
+  const guardResult = await checkColdEmailGuards({
+    email,
+    emailAccount,
+    provider,
+    coldEmailRule,
+    logger,
+  });
+
+  if (guardResult) return guardResult;
+
+  // Off by default: a false "cold" archives a real email, and in evals the
+  // decision model could not separate personalized pitches from legitimate outreach.
+  if (!env.DECISION_MODEL_COLD_EMAIL_ENABLED) {
+    return checkColdEmailWithLlm({
+      email,
+      emailAccount,
+      coldEmailRule,
+      modelType,
+      logger,
+    });
+  }
+
+  return runDecisionModelOrFallback({
+    emailAccount,
+    logger,
+    feature: "cold-email classification",
+    decide: async (config) => {
+      const result = await decideColdEmail({
+        config,
+        email,
+        emailAccount,
+        coldEmailRule,
+        logger,
+      });
+      logger.info("Decision model checked cold email", {
+        coldEmail: result.coldEmail,
+      });
+      return {
+        isColdEmail: result.coldEmail,
+        reason: "ai" as const,
+        aiReason: result.reason,
+      };
+    },
+    fallback: () =>
+      checkColdEmailWithLlm({
+        email,
+        emailAccount,
+        coldEmailRule,
+        modelType,
+        logger,
+      }),
+  });
+}
+
+export async function checkColdEmailWithLlm({
+  email,
+  emailAccount,
+  coldEmailRule,
+  modelType,
+  logger,
+}: Omit<ColdEmailGuardsInput, "provider"> & {
+  modelType?: ModelType;
+}): Promise<ColdEmailResult> {
   const res = await aiIsColdEmail(
     email,
     emailAccount,
@@ -141,26 +257,13 @@ async function aiIsColdEmail(
   coldEmailPrompt: string,
   modelType?: ModelType,
 ) {
-  const system = `You are an assistant that decides if an email is a cold email or not.
+  const system = `Decide whether the email is cold outreach. Give a concise reason.
+
+Evaluate from the recipient's perspective. A sender seeking to buy or get help with the recipient's offering is a prospective customer, not a vendor pitching the recipient, even on first contact.
 
 <instructions>
 ${coldEmailPrompt || DEFAULT_COLD_EMAIL_PROMPT}
-</instructions>
-
-<output_format>
-Return a JSON object with a "reason" and "coldEmail" field.
-The "reason" should be a concise explanation that explains why the email is or isn't considered a cold email.
-The "coldEmail" should be a boolean that is true if the email is a cold email and false otherwise.
-</output_format>
-
-<example_response>
-{
-  "reason": "This is someone trying to sell you services.",
-  "coldEmail": true
-}
-</example_response>
-
-Determine if the email is a cold email or not.`;
+</instructions>`;
 
   const prompt = `<email>
 ${stringifyEmail(email, 500)}
@@ -177,7 +280,7 @@ ${stringifyEmail(email, 500)}
 
   const response = await generateObject({
     ...modelOptions,
-    system,
+    instructions: system,
     prompt,
     schema: z.object({
       coldEmail: z.boolean(),

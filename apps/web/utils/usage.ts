@@ -14,9 +14,12 @@ import { publishAiCall } from "@inboxzero/tinybird-ai-analytics";
 import { createScopedLogger } from "@/utils/logger";
 
 const logger = createScopedLogger("usage");
+const MAX_MODELS_WARNED_FOR_MISSING_PRICING = 1000;
+const modelsWarnedForMissingPricing = new Set<string>();
 
 export type AiUsageEvent = {
   cachedInputTokens: number;
+  cacheWriteTokens: number;
   estimatedCost: number;
   inputTokens: number;
   label: string;
@@ -81,11 +84,13 @@ export async function saveAiUsage({
         estimatedCost,
         providerReportedCost,
         providerUpstreamInferenceCost,
+        providerCostSource,
       });
   const inputTokens = usage.inputTokens ?? 0;
   const outputTokens = usage.outputTokens ?? 0;
-  const cachedInputTokens = usage.cachedInputTokens ?? 0;
-  const reasoningTokens = usage.reasoningTokens ?? 0;
+  const cachedInputTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
+  const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+  const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? 0;
   const totalTokens = usage.totalTokens ?? 0;
 
   logger.info("AI call completed", {
@@ -97,6 +102,7 @@ export async function saveAiUsage({
     isUserApiKey,
     inputTokens,
     cachedInputTokens,
+    cacheWriteTokens,
     outputTokens,
     reasoningTokens,
     totalTokens,
@@ -113,6 +119,7 @@ export async function saveAiUsage({
 
   notifyAiUsageListeners({
     cachedInputTokens,
+    cacheWriteTokens,
     estimatedCost,
     inputTokens,
     label,
@@ -138,6 +145,7 @@ export async function saveAiUsage({
         completionTokens: outputTokens,
         promptTokens: inputTokens,
         cachedInputTokens,
+        cacheWriteTokens,
         reasoningTokens,
         cost: platformCost,
         estimatedCost,
@@ -175,23 +183,46 @@ export function calculateUsageCost(options: {
 }): number {
   const { provider, model, usage } = options;
   const pricing = getModelPricing({ provider, model });
-  if (!pricing) return 0;
+  if (!pricing) {
+    warnMissingPricingOnce({ provider, model });
+    return 0;
+  }
 
-  const rawCachedInputTokens = usage.cachedInputTokens ?? 0;
-  const normalizedCachedInputTokens = Math.max(0, rawCachedInputTokens);
+  const normalizedCachedInputTokens = Math.max(
+    0,
+    usage.inputTokenDetails?.cacheReadTokens ?? 0,
+  );
+  const normalizedCacheWriteTokens = Math.max(
+    0,
+    usage.inputTokenDetails?.cacheWriteTokens ?? 0,
+  );
   const inputTokens = Math.max(
     0,
-    usage.inputTokens ?? normalizedCachedInputTokens,
+    usage.inputTokens ??
+      normalizedCachedInputTokens + normalizedCacheWriteTokens,
   );
   const cachedInputTokens = Math.min(inputTokens, normalizedCachedInputTokens);
-  const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
+  const cacheWriteTokens = Math.min(
+    inputTokens - cachedInputTokens,
+    normalizedCacheWriteTokens,
+  );
+  const uncachedInputTokens = Math.max(
+    0,
+    inputTokens - cachedInputTokens - cacheWriteTokens,
+  );
   const outputTokens = Math.max(0, usage.outputTokens ?? 0);
-  const cachedInputTokenPrice = pricing.cachedInput ?? pricing.input;
+  const rates =
+    pricing.longContext && inputTokens >= pricing.longContext.minInputTokens
+      ? pricing.longContext
+      : pricing;
+  const cachedInputTokenPrice = rates.cachedInput ?? rates.input;
+  const cacheWriteTokenPrice = rates.cacheWrite ?? rates.input;
 
   return (
-    uncachedInputTokens * pricing.input +
+    uncachedInputTokens * rates.input +
     cachedInputTokens * cachedInputTokenPrice +
-    outputTokens * pricing.output
+    cacheWriteTokens * cacheWriteTokenPrice +
+    outputTokens * rates.output
   );
 }
 
@@ -227,11 +258,18 @@ function getPlatformCost({
   estimatedCost,
   providerReportedCost,
   providerUpstreamInferenceCost,
+  providerCostSource,
 }: {
   estimatedCost: number;
   providerReportedCost?: number;
   providerUpstreamInferenceCost?: number;
+  providerCostSource?: string;
 }) {
+  if (
+    providerCostSource === "perplexity_usage" &&
+    isNonNegativeFiniteNumber(providerReportedCost)
+  )
+    return providerReportedCost;
   if (isPositiveFiniteNumber(providerReportedCost)) {
     return providerReportedCost;
   }
@@ -281,6 +319,29 @@ function buildModelLookupCandidates({
   }
 
   return [...new Set(candidates)];
+}
+
+function warnMissingPricingOnce({
+  provider,
+  model,
+}: {
+  provider: string;
+  model: string;
+}) {
+  const key = `${provider}:${model}`;
+  if (modelsWarnedForMissingPricing.has(key)) return;
+
+  // User-configured model IDs are open-ended, so keep the set bounded.
+  if (
+    modelsWarnedForMissingPricing.size >= MAX_MODELS_WARNED_FOR_MISSING_PRICING
+  ) {
+    modelsWarnedForMissingPricing.clear();
+  }
+  modelsWarnedForMissingPricing.add(key);
+  logger.warn("No pricing for model; estimated cost recorded as 0", {
+    provider,
+    model,
+  });
 }
 
 function notifyAiUsageListeners(event: AiUsageEvent): void {

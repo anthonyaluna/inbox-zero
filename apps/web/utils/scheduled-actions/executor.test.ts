@@ -26,6 +26,7 @@ vi.mock("@/utils/ai/actions", () => ({
 vi.mock("@/utils/email/provider", () => ({
   createEmailProvider: vi.fn().mockResolvedValue({
     getMessage: vi.fn().mockResolvedValue({
+      externalUrl: "https://outlook.office.com/owa/?ItemID=scheduled-1",
       id: "msg-123",
       threadId: "thread-123",
       headers: {},
@@ -53,7 +54,7 @@ describe("executor", () => {
   });
 
   describe("executeScheduledAction", () => {
-    it("should successfully execute action and mark as completed", async () => {
+    it("preserves the provider link when executing a delayed action", async () => {
       mockScheduledActionUpdate(ScheduledActionStatus.COMPLETED);
       mockExecutedActionCreate();
       mockExecutedRuleFind();
@@ -67,6 +68,13 @@ describe("executor", () => {
       );
 
       expect(result.success).toBe(true);
+      expect(runActionFunction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: expect.objectContaining({
+            externalUrl: "https://outlook.office.com/owa/?ItemID=scheduled-1",
+          }),
+        }),
+      );
       expect(prisma.scheduledAction.update).toHaveBeenCalledWith({
         where: { id: "scheduled-action-123" },
         data: {
@@ -84,6 +92,38 @@ describe("executor", () => {
         },
       });
       expectExecutedRuleStatus(ExecutedRuleStatus.APPLIED);
+    });
+
+    it("persists provider message IDs for delayed sending actions", async () => {
+      mockScheduledActionUpdate(ScheduledActionStatus.COMPLETED);
+      mockExecutedActionCreate({ type: ActionType.REPLY });
+      mockExecutedRuleFind();
+      mockCompletionCounts({ pendingActions: 0, failedActions: 0 });
+      mockExecutedRuleUpdate(ExecutedRuleStatus.APPLIED);
+      vi.mocked(runActionFunction).mockResolvedValue({
+        sentMessageIds: ["sent-message-1"],
+      });
+
+      await executeScheduledAction(
+        { ...mockScheduledAction, actionType: ActionType.REPLY },
+        await getMockEmailProvider(),
+        logger,
+      );
+
+      expect(prisma.executedAction.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          executionStartedAt: expect.any(Date),
+        }),
+      });
+      expect(prisma.executedAction.update).toHaveBeenCalledWith({
+        where: { id: "executed-action-123" },
+        data: {
+          executionStatus: ExecutedActionStatus.SUCCEEDED,
+          executedAt: expect.any(Date),
+          executionError: Prisma.DbNull,
+          sentMessageIds: ["sent-message-1"],
+        },
+      });
     });
 
     it("records skipped delayed actions without failing the scheduled action", async () => {
@@ -113,6 +153,68 @@ describe("executor", () => {
         },
       });
       expectExecutedRuleStatus(ExecutedRuleStatus.APPLIED);
+    });
+
+    it.each([
+      {
+        name: "move to folder",
+        fields: {
+          actionType: ActionType.MOVE_FOLDER,
+          folderName: "Receipts",
+          folderId: "folder-receipts",
+        },
+        expected: { folderName: "Receipts", folderId: "folder-receipts" },
+      },
+      {
+        name: "label",
+        fields: {
+          actionType: ActionType.LABEL,
+          label: "Receipts",
+          labelId: "Label_42",
+        },
+        expected: { label: "Receipts", labelId: "Label_42" },
+      },
+    ])("runs a delayed $name action with its saved target", async ({
+      fields,
+      expected,
+    }) => {
+      const scheduledAction = {
+        ...mockScheduledAction,
+        labelId: null,
+        folderName: null,
+        folderId: null,
+        ...fields,
+      };
+      mockScheduledActionUpdate(
+        ScheduledActionStatus.COMPLETED,
+        scheduledAction,
+      );
+      // Echo what the executor stores, since that row is what the action runs on.
+      prisma.executedAction.create.mockImplementation(
+        ({ data }: { data: object }) =>
+          ({ id: "executed-action-123", ...data }) as any,
+      );
+      mockExecutedRuleFind();
+      mockCompletionCounts({ pendingActions: 0, failedActions: 0 });
+      mockExecutedRuleUpdate(ExecutedRuleStatus.APPLIED);
+
+      await executeScheduledAction(
+        scheduledAction,
+        await getMockEmailProvider(),
+        logger,
+      );
+
+      expect(prisma.executedAction.create).toHaveBeenCalledWith({
+        data: expect.objectContaining(expected),
+      });
+      expect(runActionFunction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: expect.objectContaining({
+            type: fields.actionType,
+            ...expected,
+          }),
+        }),
+      );
     });
 
     it("forwards selectedAttachments into the executed action", async () => {
@@ -200,6 +302,7 @@ describe("executor", () => {
           code: "ErrorTimeout",
           statusCode: 504,
           requestId: "graph-request-456",
+          sentMessageIds: ["sent-message-before-failure"],
         }),
       );
 
@@ -227,6 +330,7 @@ describe("executor", () => {
             statusCode: 504,
             requestId: "graph-request-456",
           },
+          sentMessageIds: ["sent-message-before-failure"],
         },
       });
       expectExecutedRuleStatus(

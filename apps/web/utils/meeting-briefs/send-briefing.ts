@@ -1,13 +1,13 @@
 import { render } from "@react-email/render";
 import { env } from "@/env";
 import { sendNotificationEmail } from "@/utils/email/send-notification-email";
-import { sendMeetingBriefingEmail } from "@inboxzero/resend";
+import { sendMeetingBriefingEmail } from "@inboxzero/transactional-email";
 import MeetingBriefingEmail, {
   generateMeetingBriefingSubject,
   type MeetingBriefingEmailProps,
   type BriefingContent,
   type InternalTeamMember,
-} from "@inboxzero/resend/emails/meeting-briefing";
+} from "@inboxzero/transactional-email/emails/meeting-briefing";
 import {
   MessagingProvider,
   MessagingRoutePurpose,
@@ -344,6 +344,15 @@ function formatMeetingBriefingText({
 
   if (eventUrl) {
     sections.push(`Calendar link: ${eventUrl}`);
+  }
+
+  if (briefingContent.priorities.length > 0) {
+    sections.push(
+      [
+        "Meeting priorities",
+        ...briefingContent.priorities.map((priority) => `- ${priority}`),
+      ].join("\n"),
+    );
   }
 
   for (const guest of briefingContent.guests) {

@@ -3,6 +3,7 @@ import type { Logger } from "@/utils/logger";
 import {
   getProviderFromRateLimitApiErrorType,
   type EmailProviderRateLimitProvider,
+  isProviderRateLimitModeError,
   ProviderRateLimitModeError,
   toRateLimitProvider,
 } from "@/utils/email/rate-limit-mode-error";
@@ -14,6 +15,7 @@ import {
 import {
   calculateRetryDelay,
   extractErrorInfo,
+  getExplicitRetryDelayMs,
   isRetryableError,
 } from "@/utils/gmail/retry";
 import {
@@ -25,6 +27,8 @@ import { getRetryAfterHeaderFromError } from "@/utils/retry/get-retry-after-head
 
 const DEFAULT_RATE_LIMIT_DELAY_MS = 30_000;
 const RETRY_AT_BUFFER_SECONDS = 5;
+// Gmail's per-user quotas reset per minute.
+const GMAIL_QUOTA_WINDOW_MS = 60_000;
 
 export type EmailProviderRateLimitState = {
   provider: EmailProviderRateLimitProvider;
@@ -180,17 +184,23 @@ export async function assertProviderNotRateLimited({
   provider,
   logger,
   source,
+  prefetchedState,
 }: {
   emailAccountId: string;
   provider: EmailProviderRateLimitProvider;
   logger?: Logger;
   source?: string;
+  prefetchedState?: EmailProviderRateLimitState | null;
 }) {
-  const state = await getEmailProviderRateLimitState({
-    emailAccountId,
-    logger,
-  });
+  const state =
+    prefetchedState !== undefined
+      ? prefetchedState
+      : await getEmailProviderRateLimitState({
+          emailAccountId,
+          logger,
+        });
   if (!state || state.provider !== provider) return;
+  if (state.retryAt.getTime() <= Date.now()) return;
 
   logger?.warn("Skipping provider call while rate-limit mode is active", {
     emailAccountId,
@@ -291,11 +301,58 @@ export function getProviderRateLimitDelayMs({
   provider: EmailProviderRateLimitProvider;
   attemptNumber: number;
 }) {
+  // The guard's own error is not a provider response. Recording it would
+  // push retryAt forward on every skipped call, so the mode never expires.
+  if (isProviderRateLimitModeError(error)) return null;
+
   if (provider === "google") {
     return getGoogleRateLimitDelayMs(error, attemptNumber);
   }
 
   return getMicrosoftRateLimitDelayMs(error, attemptNumber);
+}
+
+/** Seconds until the provider should accept requests again, for a Retry-After header. */
+export function getProviderRateLimitRetryAfterSeconds({
+  error,
+  provider,
+}: {
+  error: unknown;
+  provider: string | null | undefined;
+}): number | undefined {
+  const rateLimitProvider = toRateLimitProvider(provider);
+  let delayMs: number | null = null;
+  if (isProviderRateLimitModeError(error)) {
+    delayMs = error.retryAt
+      ? new Date(error.retryAt).getTime() - Date.now()
+      : null;
+  } else if (rateLimitProvider === "google") {
+    delayMs = getGoogleRetryAfterMs(error);
+  } else if (rateLimitProvider) {
+    delayMs = getProviderRateLimitDelayMs({
+      error,
+      provider: rateLimitProvider,
+      attemptNumber: 1,
+    });
+  }
+
+  if (!delayMs || delayMs <= 0) return;
+  return Math.ceil(delayMs / 1000);
+}
+
+// Without an explicit retry time, Gmail's in-request backoff starts at 1s,
+// which is too short for a client deciding when to come back.
+function getGoogleRetryAfterMs(error: unknown) {
+  const errorInfo = extractErrorInfo(error);
+  if (!isRetryableError(errorInfo).isRateLimit) return null;
+
+  const explicitDelayMs = getExplicitRetryDelayMs(
+    getRetryAfterHeaderFromError(error),
+    errorInfo.errorMessage,
+  );
+  return explicitDelayMs && explicitDelayMs > 0
+    ? explicitDelayMs
+    : GMAIL_QUOTA_WINDOW_MS;
 }
 
 function getGoogleRateLimitDelayMs(error: unknown, attemptNumber: number) {

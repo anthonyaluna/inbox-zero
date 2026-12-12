@@ -1,13 +1,32 @@
 "use client";
 
 import { useAccount } from "@/providers/EmailAccountProvider";
-import type { ReactNode } from "react";
-import { format } from "date-fns";
-import Link from "next/link";
-import { ChevronDownIcon, MailPlusIcon, TextQuoteIcon } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import type { I18n } from "@lingui/core";
+import { Plural, Trans, useLingui } from "@lingui/react/macro";
+import {
+  ChevronDownIcon,
+  MailPlusIcon,
+  MoreHorizontalIcon,
+  TextQuoteIcon,
+  Trash2Icon,
+} from "lucide-react";
+import { useAction } from "next-safe-action/hooks";
+import { useSWRConfig } from "swr";
 import { LoadingContent } from "@/components/LoadingContent";
 import { MutedText } from "@/components/Typography";
+import { toastError, toastSuccess } from "@/components/Toast";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardBlue, CardContent } from "@/components/ui/card";
@@ -23,10 +42,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getMeetingDetailState } from "@/app/(app)/[emailAccountId]/meetings/meeting-detail-state";
 import { useMeetingRecorderMeeting } from "@/hooks/useMeetingRecorder";
+import { useProductAnalytics } from "@/hooks/useProductAnalytics";
+import { deleteMeetingNotesAction } from "@/utils/actions/meeting-recorder";
+import { getActionErrorMessage } from "@/utils/error";
 import { formatTranscriptTimestamp } from "@/utils/meeting-recorder/transcript-prompt";
+import { getAccountScopedKey } from "@/utils/swr";
 
 export function MeetingDetail({
   meetingId,
@@ -35,14 +64,23 @@ export function MeetingDetail({
   meetingId: string | null;
   onClose: () => void;
 }) {
+  const { t, i18n } = useLingui();
   const { emailAccountId } = useAccount();
-  const { data, isLoading, error } = useMeetingRecorderMeeting(
-    meetingId,
-    emailAccountId,
-  );
+  const analytics = useProductAnalytics();
+  const { mutate } = useSWRConfig();
+  const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+  const {
+    data,
+    isLoading,
+    error,
+    mutate: mutateMeeting,
+  } = useMeetingRecorderMeeting(meetingId, emailAccountId);
 
   const summary = data?.summary;
   const transcript = data?.recording?.transcript;
+  const recapSentAt = data?.recapSentAt
+    ? formatRecapSentAt(i18n, data.recapSentAt)
+    : null;
 
   const state = getMeetingDetailState({
     hasSummary: !!summary,
@@ -50,17 +88,70 @@ export function MeetingDetail({
     recordingStatus: data?.recording?.status,
     processingStatus: data?.processingStatus,
   });
+  const { execute: deleteNotes, isExecuting: isDeleting } = useAction(
+    deleteMeetingNotesAction.bind(null, emailAccountId),
+    {
+      onSuccess: async () => {
+        await Promise.all([
+          mutateMeeting(undefined, { revalidate: false }),
+          mutate(
+            getAccountScopedKey(
+              "/api/user/meeting-recorder/meetings",
+              emailAccountId,
+            ),
+          ),
+        ]);
+        toastSuccess({ description: t`Meeting notes deleted.` });
+        setIsDeleteOpen(false);
+        onClose();
+      },
+      onError: ({ error: actionError }) => {
+        toastError({
+          description: getActionErrorMessage(actionError, {
+            prefix: t`Failed to delete meeting notes`,
+          }),
+        });
+      },
+    },
+  );
 
   return (
     <Dialog open={!!meetingId} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{data?.eventTitle ?? "Meeting"}</DialogTitle>
-          {data && (
-            <DialogDescription>
-              {formatMeetingTimeRange(data.startTime, data.endTime)}
-            </DialogDescription>
-          )}
+          <div className="flex items-start justify-between gap-3 pr-8">
+            <div className="space-y-1.5">
+              <DialogTitle>{data?.eventTitle ?? t`Meeting`}</DialogTitle>
+              {data && (
+                <DialogDescription>
+                  {formatMeetingTimeRange(i18n, data.startTime, data.endTime)}
+                </DialogDescription>
+              )}
+            </div>
+            {data?.recording && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={t`Meeting options`}
+                  >
+                    <MoreHorizontalIcon className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    className="text-destructive focus:text-destructive"
+                    onSelect={() => setIsDeleteOpen(true)}
+                  >
+                    <Trash2Icon className="mr-2 size-4" />
+                    <Trans>Delete notes</Trans>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
         </DialogHeader>
 
         <LoadingContent
@@ -70,7 +161,9 @@ export function MeetingDetail({
         >
           {state === "recording-failed" && (
             <Alert variant="destructive">
-              <AlertTitle>This meeting was not recorded</AlertTitle>
+              <AlertTitle>
+                <Trans>This meeting was not recorded</Trans>
+              </AlertTitle>
               <AlertDescription>
                 {data?.recording?.failureReason}
               </AlertDescription>
@@ -79,49 +172,64 @@ export function MeetingDetail({
 
           {state === "processing-failed" && (
             <Alert variant="destructive">
-              <AlertTitle>The notes could not be written</AlertTitle>
+              <AlertTitle>
+                <Trans>The notes could not be written</Trans>
+              </AlertTitle>
               <AlertDescription>
-                The recording is there, but summarizing it kept failing. The
-                transcript is still available below.
+                <Trans>
+                  The recording is there, but summarizing it kept failing. The
+                  transcript is still available below.
+                </Trans>
               </AlertDescription>
             </Alert>
           )}
 
           {state === "notes-unavailable" && (
             <Alert>
-              <AlertTitle>No summary was created</AlertTitle>
+              <AlertTitle>
+                <Trans>No summary was created</Trans>
+              </AlertTitle>
               <AlertDescription>
                 {transcript?.length
-                  ? "The transcript is still available below."
-                  : "No usable transcript was available for this meeting."}
+                  ? t`The transcript is still available below.`
+                  : t`No usable transcript was available for this meeting.`}
               </AlertDescription>
             </Alert>
           )}
 
           {state === "processing" && (
             <MutedText>
-              The recording is in progress or being processed. Notes will appear
-              here when they are ready.
+              <Trans>
+                The recording is being processed. Notes will appear here when
+                they are ready.
+              </Trans>
             </MutedText>
           )}
 
           {state === "not-recorded" && (
-            <MutedText>This meeting has not been recorded yet.</MutedText>
+            <MutedText>
+              <Trans>This meeting has not been recorded yet.</Trans>
+            </MutedText>
           )}
 
           {!summary && state === "notes" && (
-            <MutedText>The summary is still being written.</MutedText>
+            <MutedText>
+              <Trans>The summary is still being written.</Trans>
+            </MutedText>
           )}
 
           {summary && (
             <>
-              <DetailSection title="Summary">
+              <DetailSection title={t`Summary`}>
                 <p className="text-sm leading-relaxed">{summary.overview}</p>
-                <SummaryList items={summary.keyDecisions} title="Decisions" />
+                <SummaryList
+                  items={summary.keyDecisions}
+                  title={t`Decisions`}
+                />
               </DetailSection>
 
               {summary.actionItems.length > 0 && (
-                <DetailSection title="Action items">
+                <DetailSection title={t`Action items`}>
                   <ul className="space-y-2">
                     {summary.actionItems.map((item, index) => (
                       <li
@@ -143,14 +251,14 @@ export function MeetingDetail({
               {!!(
                 summary.openQuestions?.length || summary.nextSteps?.length
               ) && (
-                <DetailSection title="Still open">
+                <DetailSection title={t`Still open`}>
                   <SummaryList
                     items={summary.openQuestions ?? []}
-                    title="Open questions"
+                    title={t`Open questions`}
                   />
                   <SummaryList
                     items={summary.nextSteps ?? []}
-                    title="Next steps"
+                    title={t`Next steps`}
                   />
                 </DetailSection>
               )}
@@ -163,30 +271,47 @@ export function MeetingDetail({
                 <div className="flex items-center gap-2">
                   <MailPlusIcon className="size-4 text-blue-600 dark:text-blue-400" />
                   <span className="text-sm font-medium">
-                    Follow-up draft is ready
+                    <Trans>Follow-up draft is ready</Trans>
                   </span>
                 </div>
                 <MutedText>
-                  It is sitting in your drafts, addressed to the other
-                  attendees. Nothing was sent for you.
+                  <Trans>
+                    It is sitting in your drafts, addressed to the other
+                    attendees. Nothing was sent for you.
+                  </Trans>
                 </MutedText>
                 <Button asChild variant="outline" size="sm">
-                  <Link href={`/${emailAccountId}/mail?type=draft`}>
-                    Go to drafts
-                  </Link>
+                  <a
+                    href={getFollowUpDraftUrl(data.id, emailAccountId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() =>
+                      analytics.captureAction(
+                        "meeting_recorder_follow_up_draft_opened",
+                      )
+                    }
+                  >
+                    <Trans>Go to drafts</Trans>
+                  </a>
                 </Button>
               </CardContent>
             </CardBlue>
           )}
 
           {!!transcript?.length && (
-            <Collapsible>
+            <Collapsible defaultOpen>
               <Card>
                 <CollapsibleTrigger className="group flex w-full items-center gap-3 p-4 text-left hover:bg-accent/50">
                   <TextQuoteIcon className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="text-sm font-medium">Transcript</span>
+                  <span className="text-sm font-medium">
+                    <Trans>Transcript</Trans>
+                  </span>
                   <span className="flex-1 text-sm text-muted-foreground">
-                    {transcript.length} lines
+                    <Plural
+                      value={transcript.length}
+                      one="# line"
+                      other="# lines"
+                    />
                   </span>
                   <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
                 </CollapsibleTrigger>
@@ -208,13 +333,48 @@ export function MeetingDetail({
             </Collapsible>
           )}
 
-          {data?.recapSentAt && (
+          {recapSentAt && (
             <MutedText className="text-xs">
-              Notes emailed{" "}
-              {format(new Date(data.recapSentAt), "MMM d 'at' h:mm a")}
+              <Trans>Notes emailed {recapSentAt}</Trans>
             </MutedText>
           )}
         </LoadingContent>
+
+        <AlertDialog open={isDeleteOpen} onOpenChange={setIsDeleteOpen}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                <Trans>Delete meeting notes?</Trans>
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                <Trans>
+                  The summary and transcript will be permanently deleted from
+                  Inbox Zero. Recap emails already sent and follow-up drafts in
+                  your mailbox will remain.
+                </Trans>
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={isDeleting}>
+                <Trans>Cancel</Trans>
+              </AlertDialogCancel>
+              <AlertDialogAction
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                disabled={isDeleting || !meetingId}
+                onClick={(event) => {
+                  event.preventDefault();
+                  if (meetingId) deleteNotes({ meetingId });
+                }}
+              >
+                {isDeleting ? (
+                  <Trans>Deleting...</Trans>
+                ) : (
+                  <Trans>Delete</Trans>
+                )}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </DialogContent>
     </Dialog>
   );
@@ -256,12 +416,30 @@ function SummaryList({ title, items }: { title: string; items: string[] }) {
   );
 }
 
+function getFollowUpDraftUrl(meetingId: string, emailAccountId: string) {
+  return `/api/user/meeting-recorder/meetings/${encodeURIComponent(meetingId)}/draft?emailAccountId=${encodeURIComponent(emailAccountId)}`;
+}
+
 function formatMeetingTimeRange(
+  i18n: I18n,
   startTime: string | Date,
   endTime: string | Date,
 ) {
   const start = new Date(startTime);
   const end = new Date(endTime);
+  const time: Intl.DateTimeFormatOptions = {
+    hour: "numeric",
+    minute: "2-digit",
+  };
 
-  return `${format(start, "EEE, MMM d")} · ${format(start, "h:mm")} – ${format(end, "h:mm a")}`;
+  return `${i18n.date(start, { weekday: "short", month: "short", day: "numeric" })} · ${i18n.date(start, time)} – ${i18n.date(end, time)}`;
+}
+
+function formatRecapSentAt(i18n: I18n, sentAt: string | Date) {
+  return i18n.date(new Date(sentAt), {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }

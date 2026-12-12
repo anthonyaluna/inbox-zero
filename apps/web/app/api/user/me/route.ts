@@ -1,13 +1,23 @@
 import { NextResponse } from "next/server";
+import { env } from "@/env";
 import prisma from "@/utils/prisma";
 import { withError } from "@/utils/middleware";
 import { SafeError } from "@/utils/error";
+import { deletionCancelsStripeSubscription } from "@/ee/billing/stripe/account-deletion";
 import { auth } from "@/utils/auth";
 import {
+  isDecisionModelAvailable,
+  isDecisionModelEnabledForUser,
+} from "@/utils/decision-model/decision-model";
+import {
   getRemainingUnsubscribeCredits,
-  isAdminForPremium,
   premiumEntitlementSelect,
 } from "@/utils/premium";
+import {
+  billingAccessPremiumSelect,
+  getBillingAccessDenial,
+  organizationBillingPrincipalsSelect,
+} from "@/utils/premium/billing-access";
 
 export type UserResponse = Awaited<ReturnType<typeof getUser>> | null;
 
@@ -26,11 +36,13 @@ async function getUser({
       aiProvider: true,
       aiModel: true,
       aiApiKey: true,
+      decisionModelEnabled: true,
       webhookSecret: true,
       announcementDismissedAt: true,
       dismissedHints: true,
       premium: {
         select: {
+          ...billingAccessPremiumSelect,
           ...premiumEntitlementSelect,
           lemonSqueezyCustomerId: true,
           lemonSqueezySubscriptionId: true,
@@ -43,7 +55,7 @@ async function getUser({
           emailAccountsAccess: true,
           lemonLicenseKey: true,
           pendingInvites: true,
-          admins: { select: { id: true } },
+          _count: { select: { users: true } },
         },
       },
       emailAccounts: {
@@ -58,6 +70,7 @@ async function getUser({
               role: true,
               organization: {
                 select: {
+                  ...organizationBillingPrincipalsSelect,
                   name: true,
                 },
               },
@@ -71,19 +84,31 @@ async function getUser({
   if (!user) throw new SafeError("User not found");
 
   const members = user.emailAccounts.flatMap((account) =>
-    account.members.map((member) => ({
-      ...member,
+    account.members.map(({ organizationId, role, organization }) => ({
+      organizationId,
+      role,
+      organization: { name: organization.name },
       emailAccountId: account.id,
     })),
   );
 
   const { aiApiKey, webhookSecret, emailAccounts } = user;
+  const billingAccessDenial = getBillingAccessDenial(user.id, user);
+  const canManageBillingAccess = billingAccessDenial === null;
   let premium = null;
   if (user.premium) {
-    const { admins, ...premiumData } = user.premium;
+    const {
+      admins: _admins,
+      id: _premiumId,
+      _count: _memberCount,
+      ...premiumData
+    } = user.premium;
     premium = {
       ...premiumData,
-      isAdmin: isAdminForPremium(admins, user.id),
+      isAdmin: canManageBillingAccess,
+      deletionCancelsStripeSubscription: deletionCancelsStripeSubscription(
+        user.premium,
+      ),
     };
   }
 
@@ -92,6 +117,8 @@ async function getUser({
     createdAt: user.createdAt,
     aiProvider: user.aiProvider,
     aiModel: user.aiModel,
+    isDecisionModelAvailable: isDecisionModelAvailable(),
+    decisionModelEnabled: isDecisionModelEnabledForUser(user),
     announcementDismissedAt: user.announcementDismissedAt,
     dismissedHints: user.dismissedHints,
     premium,
@@ -104,6 +131,10 @@ async function getUser({
     })),
     hasAiApiKey: !!aiApiKey,
     hasWebhookSecret: !!webhookSecret,
+    // Native apps read plans from `premium`; this tells them the server grants everything.
+    premiumChecksBypassed: Boolean(env.NEXT_PUBLIC_BYPASS_PREMIUM_CHECKS),
+    canManageBilling: canManageBillingAccess,
+    billingAccessDenial,
     members,
   };
 }

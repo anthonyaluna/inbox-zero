@@ -1,5 +1,6 @@
 "use client";
 
+import { Trans } from "@lingui/react/macro";
 import { useCallback } from "react";
 import { useParams, usePathname, useSearchParams } from "next/navigation";
 import Link from "next/link";
@@ -23,6 +24,7 @@ import type { GetEmailAccountsResponse } from "@/app/api/user/email-accounts/rou
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { setLastEmailAccountAction } from "@/utils/actions/email-account-cookie";
 import { ProfileImage } from "@/components/ProfileImage";
+import { getAccountSwitchUrl } from "@/utils/account-switch-url";
 import { redirectToSafeUrl } from "@/utils/redirect";
 export function AccountSwitcher() {
   const { data: accountsData } = useAccounts();
@@ -53,19 +55,12 @@ export function AccountSwitcherInternal({
     (emailAccountId: string) => {
       if (!activeEmailAccountId) return `/${emailAccountId}/setup`;
 
-      const basePath = pathname.split("?")[0] || "/";
-      const tab = searchParams.get("tab");
-
-      if (params.emailAccountId) {
-        const segments = basePath.split("/").filter(Boolean);
-        if (segments[0] === params.emailAccountId) {
-          segments[0] = emailAccountId;
-          const newBasePath = `/${segments.join("/")}`;
-          return `${newBasePath}${tab ? `?tab=${tab}` : ""}`;
-        }
-      }
-
-      return `${basePath}${tab ? `?tab=${tab}` : ""}`;
+      return getAccountSwitchUrl({
+        pathname,
+        currentAccountId: params.emailAccountId,
+        targetAccountId: emailAccountId,
+        tab: searchParams.get("tab"),
+      });
     },
     [pathname, activeEmailAccountId, params.emailAccountId, searchParams],
   );
@@ -119,7 +114,9 @@ export function AccountSwitcherInternal({
                   </div>
                 </>
               ) : (
-                <div>Choose account</div>
+                <div>
+                  <Trans>Choose account</Trans>
+                </div>
               )}
               <ChevronsUpDown className="ml-auto" />
             </SidebarMenuButton>
@@ -131,7 +128,7 @@ export function AccountSwitcherInternal({
             sideOffset={4}
           >
             <DropdownMenuLabel className="text-xs text-muted-foreground">
-              Accounts
+              <Trans>Accounts</Trans>
             </DropdownMenuLabel>
             {emailAccounts.map((emailAccount) => (
               <DropdownMenuItem
@@ -164,7 +161,7 @@ export function AccountSwitcherInternal({
                   <Plus className="size-4" />
                 </div>
                 <div className="font-medium text-muted-foreground">
-                  Add or manage accounts
+                  <Trans>Add or manage accounts</Trans>
                 </div>
               </DropdownMenuItem>
             </Link>

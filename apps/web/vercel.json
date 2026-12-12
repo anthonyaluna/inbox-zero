@@ -1,6 +1,6 @@
 {
-  "buildCommand": "cd ../.. && if [ \"$VERCEL_ENV\" = preview ] && [ \"$IS_OAUTH_PROXY_SERVER\" != true ]; then NEXT_PUBLIC_BASE_URL=https://$VERCEL_URL turbo run build --force --filter={apps/web}...; else turbo run build --filter={apps/web}...; fi",
-  "installCommand": "cd ../.. && corepack enable && bash clone-marketing.sh && pnpm install --no-frozen-lockfile",
+  "buildCommand": "bash scripts/vercel-build.sh",
+  "installCommand": "cd ../.. && export pnpm_config_enable_global_virtual_store=false && node scripts/install-private-build.mjs && unset PRIVATE_BUILD_TOKEN && bash clone-marketing.sh && corepack pnpm install --filter '!@inboxzero/desktop' --no-frozen-lockfile",
   "ignoreCommand": "bash scripts/vercel-ignore-build.sh",
   "functions": {
     "app/api/follow-up-reminders/account/queue/route.ts": {
@@ -39,6 +39,15 @@
         }
       ]
     },
+    "app/api/bulk-inbox-action/process/queue/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "queue/v2beta",
+          "topic": "bulk-inbox-action-process",
+          "retryAfterSeconds": 60
+        }
+      ]
+    },
     "app/api/meeting-recorder/process/queue/route.ts": {
       "experimentalTriggers": [
         {
@@ -62,7 +71,8 @@
         {
           "type": "queue/v2beta",
           "topic": "resend-summary",
-          "retryAfterSeconds": 60
+          "retryAfterSeconds": 60,
+          "maxDeliveries": 5
         }
       ]
     },
@@ -72,6 +82,16 @@
           "type": "queue/v2beta",
           "topic": "stripe-invoice-email",
           "retryAfterSeconds": 60
+        }
+      ]
+    },
+    "app/api/cron/draft-cleanup/account/queue/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "queue/v2beta",
+          "topic": "draft-cleanup",
+          "retryAfterSeconds": 60,
+          "maxDeliveries": 3
         }
       ]
     },
@@ -113,6 +133,10 @@
       "schedule": "0 8 * * *"
     },
     {
+      "path": "/api/resend/summary/all",
+      "schedule": "0 9 * * 1"
+    },
+    {
       "path": "/api/meeting-briefs",
       "schedule": "*/15 * * * *"
     },
@@ -129,6 +153,10 @@
       "schedule": "*/15 * * * *"
     },
     {
+      "path": "/api/cron/bulk-inbox-action-recovery",
+      "schedule": "*/10 * * * *"
+    },
+    {
       "path": "/api/cron/reasoning-retention",
       "schedule": "0 3 * * *"
     },
@@ -137,8 +165,16 @@
       "schedule": "30 3 * * *"
     },
     {
+      "path": "/api/cron/email-send-operation-retention",
+      "schedule": "45 3 * * *"
+    },
+    {
       "path": "/api/cron/draft-cleanup",
       "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/cron/indexnow",
+      "schedule": "30 6 * * *"
     }
   ]
 }

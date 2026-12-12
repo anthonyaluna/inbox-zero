@@ -32,11 +32,14 @@ const {
   mockSetChatId,
   mockSetContext,
   mockSetInput,
-  mockSetLocalStorageInput,
+  mockUseChatInput,
   mockSetMessages,
   mockSetNewChat,
   mockStop,
+  mockSubmitTextMessage,
   mockUseChats,
+  chatState,
+  voiceState,
 } = vi.hoisted(() => ({
   mockCaptureAction: vi.fn(),
   mockHandleSubmit: vi.fn(),
@@ -46,11 +49,14 @@ const {
   mockSetChatId: vi.fn(),
   mockSetContext: vi.fn(),
   mockSetInput: vi.fn(),
-  mockSetLocalStorageInput: vi.fn(),
+  mockUseChatInput: vi.fn(),
   mockSetMessages: vi.fn(),
   mockSetNewChat: vi.fn(),
   mockStop: vi.fn(),
+  mockSubmitTextMessage: vi.fn(),
   mockUseChats: vi.fn(),
+  chatState: { status: "ready" as ChatHelpers["status"] },
+  voiceState: { onSend: undefined as ((text: string) => void) | undefined },
 }));
 
 vi.mock("@/components/assistant-chat/messages", () => ({
@@ -69,6 +75,13 @@ vi.mock("@/components/assistant-chat/RenameChatDialog", () => ({
 
 vi.mock("@/components/assistant-chat/DeleteChatDialog", () => ({
   DeleteChatDialog: () => null,
+}));
+
+vi.mock("@/components/voice/VoiceInput", () => ({
+  VoiceInput: ({ onSend }: { onSend: (text: string) => void }) => {
+    voiceState.onSend = onSend;
+    return null;
+  },
 }));
 
 vi.mock("next-safe-action/hooks", () => ({
@@ -166,19 +179,19 @@ vi.mock("@/hooks/useProductAnalytics", () => ({
 }));
 
 vi.mock("@/providers/ChatProvider", () => ({
+  QueuedMessageNotSentError: class extends Error {},
   useChat: () => ({
     chat: {
       messages: [],
-      status: "ready",
-      stop: mockStop,
+      status: chatState.status,
+      stop: vi.fn(),
       regenerate: mockRegenerate,
       setMessages: mockSetMessages,
       sendMessage: vi.fn(),
     } satisfies Partial<ChatHelpers>,
     chatId: null,
-    input: "",
+    ...mockUseChatInput(),
     persistedMessageIds: new Set(),
-    setInput: mockSetInput,
     handleSubmit: mockHandleSubmit,
     setNewChat: mockSetNewChat,
     context: null,
@@ -186,6 +199,11 @@ vi.mock("@/providers/ChatProvider", () => ({
     attachments: [],
     setAttachments: mockSetAttachments,
     setChatId: mockSetChatId,
+    submitTextMessage: mockSubmitTextMessage,
+    queuedMessage: null,
+    sendQueuedMessageNow: vi.fn(),
+    unqueueMessage: vi.fn(),
+    stop: mockStop,
   }),
 }));
 
@@ -195,12 +213,14 @@ vi.mock("@/utils/auth-client", () => ({
   }),
 }));
 
-vi.mock("usehooks-ts", () => ({
-  useLocalStorage: () => ["", mockSetLocalStorageInput] as const,
-}));
-
 afterEach(() => {
   cleanup();
+});
+
+beforeEach(() => {
+  chatState.status = "ready";
+  window.localStorage.clear();
+  mockUseChatInput.mockReturnValue({ input: "", setInput: mockSetInput });
 });
 
 describe("Chat history", () => {
@@ -233,6 +253,112 @@ describe("Chat history", () => {
   });
 });
 
+describe("Chat input draft", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUseChats.mockReturnValue({
+      data: undefined,
+      error: undefined,
+      isLoading: false,
+      mutate: mockMutate,
+    });
+  });
+
+  it("keeps up with a rapid burst of input and saves the draft", async () => {
+    mockUseChatInput.mockImplementation(() => {
+      const [input, setInput] = React.useState("");
+      return { input, setInput };
+    });
+    const { Chat } = await import("@/components/assistant-chat/chat");
+    render(<Chat open />);
+    const textarea = screen.getByTestId("chat-input") as HTMLTextAreaElement;
+    const setNativeValue = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+
+    // Outside act, React commits each controlled update synchronously, like a
+    // text expander or dictation tool typing faster than React schedules work.
+    const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const previous = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+    actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      for (let i = 0; i < 200; i++) {
+        setNativeValue?.call(textarea, `${textarea.value}x`);
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    } finally {
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = previous;
+    }
+
+    expect(textarea.value).toBe("x".repeat(200));
+    expect(window.localStorage.getItem("input")).toBe(
+      JSON.stringify("x".repeat(200)),
+    );
+  });
+
+  it("restores a saved draft on mount", async () => {
+    window.localStorage.setItem("input", JSON.stringify("Saved draft"));
+    const { Chat } = await import("@/components/assistant-chat/chat");
+
+    render(<Chat open />);
+
+    expect(mockSetInput).toHaveBeenCalledWith("Saved draft");
+  });
+});
+
+describe("Chat voice send", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUseChats.mockReturnValue({
+      data: undefined,
+      error: undefined,
+      isLoading: false,
+      mutate: mockMutate,
+    });
+  });
+
+  it("keeps a dictated message in the input when sending it fails", async () => {
+    mockSubmitTextMessage.mockRejectedValueOnce(new Error("Forbidden"));
+    const { Chat } = await import("@/components/assistant-chat/chat");
+    render(<Chat open />);
+
+    voiceState.onSend?.("Find the SAFE I need to pay");
+
+    await waitFor(() => {
+      expect(mockSetInput).toHaveBeenCalled();
+    });
+    const restore = mockSetInput.mock.calls.at(-1)?.[0];
+    expect(restore("Typed while sending")).toBe(
+      "Find the SAFE I need to pay\n\nTyped while sending",
+    );
+  });
+});
+
+describe("Chat stop", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUseChats.mockReturnValue({
+      data: undefined,
+      error: undefined,
+      isLoading: false,
+      mutate: mockMutate,
+    });
+  });
+
+  it("stops the run on the server, not just the local stream", async () => {
+    chatState.status = "streaming";
+    const { Chat } = await import("@/components/assistant-chat/chat");
+
+    const { container } = render(<Chat open />);
+    const submitButton = container.querySelector('button[type="submit"]');
+    if (!submitButton) throw new Error("Submit button not found");
+    fireEvent.click(submitButton);
+
+    expect(mockStop).toHaveBeenCalledTimes(1);
+  });
+});
+
 const chatHistoryEntry = {
   id: "chat-1",
   name: "Project update",
@@ -241,5 +367,7 @@ const chatHistoryEntry = {
   deletedAt: null,
   compactionCount: 0,
   lastSeenRulesRevision: null,
+  activeStreamId: null,
+  activeStreamStartedAt: null,
   emailAccountId: "email-account-1",
 } satisfies ChatHistoryEntry;

@@ -1,5 +1,5 @@
 import { isDefined } from "@/utils/types";
-import { getGoogleGmailBatchUrl } from "@/utils/google/oauth";
+import { getGoogleGmailBatchUrl } from "@/utils/gmail/oauth";
 import { createScopedLogger } from "@/utils/logger";
 
 const logger = createScopedLogger("gmail/batch");
@@ -12,6 +12,8 @@ export async function getBatch(
   ids: string[],
   endpoint: string, // e.g. /gmail/v1/users/me/messages
   accessToken: string,
+  queryString?: string,
+  batchUrl?: string,
 ) {
   if (!ids.length) return [];
   if (ids.length > BATCH_LIMIT) {
@@ -21,12 +23,13 @@ export async function getBatch(
   }
 
   let batchRequestBody = "";
+  const query = queryString ? `?${queryString}` : "";
   for (const id of ids) {
-    batchRequestBody += `--batch_boundary\nContent-Type: application/http\n\nGET ${endpoint}/${id}\n\n`;
+    batchRequestBody += `--batch_boundary\nContent-Type: application/http\n\nGET ${endpoint}/${encodeURIComponent(id)}${query}\n\n`;
   }
   batchRequestBody += "--batch_boundary--";
 
-  const res = await fetch(getGoogleGmailBatchUrl(), {
+  const res = await fetch(batchUrl || getGoogleGmailBatchUrl(), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,

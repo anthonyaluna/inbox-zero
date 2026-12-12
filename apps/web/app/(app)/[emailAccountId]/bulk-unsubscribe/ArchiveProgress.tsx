@@ -1,55 +1,62 @@
 "use client";
 
+import { plural } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
 import { memo, useEffect } from "react";
-import { resetTotalThreads, useQueueState } from "@/store/archive-queue";
-import { useArchiveQueueProgress } from "@/store/archive-sender-queue";
+import {
+  clearArchiveSenderStatuses,
+  useArchiveQueueProgress,
+} from "@/store/archive-sender-queue";
 import { ProgressPanel } from "@/components/ProgressPanel";
 import { useAccount } from "@/providers/EmailAccountProvider";
 
-export const ArchiveProgress = memo(() => {
-  const { emailAccountId } = useAccount();
-  const { totalThreads, activeThreads } = useQueueState();
-  const bulkArchiveProgress = useArchiveQueueProgress(emailAccountId);
+// A named function rather than an inline arrow: the Lingui macro resolves a
+// nested plural() inside memo(() => ...) to the global i18n instance.
+export const ArchiveProgress = memo(ArchiveProgressPanel);
 
-  const hasBackendProgress = Boolean(bulkArchiveProgress?.totalItems);
-  const threadsRemaining = Object.values(activeThreads || {}).length;
-  const totalProcessed = totalThreads - threadsRemaining;
-  const localProgress =
-    totalThreads > 0 ? (totalProcessed / totalThreads) * 100 : 0;
-  const isLocalCompleted = localProgress === 100;
+function ArchiveProgressPanel() {
+  const { t } = useLingui();
+  const { emailAccountId } = useAccount();
+  const bulkArchiveProgress = useArchiveQueueProgress(emailAccountId);
+  const totalItems = bulkArchiveProgress?.totalItems ?? 0;
+  const completedItems = bulkArchiveProgress?.completedItems ?? 0;
+  const failedItems = bulkArchiveProgress?.failedItems ?? 0;
+  const activeItems = bulkArchiveProgress?.activeItems ?? 0;
 
   useEffect(() => {
-    if (!isLocalCompleted) return;
-
-    const resetTimeout = setTimeout(() => {
-      resetTotalThreads();
-    }, 5000);
-
-    return () => clearTimeout(resetTimeout);
-  }, [isLocalCompleted]);
-
-  if (hasBackendProgress) {
-    return (
-      <ProgressPanel
-        totalItems={bulkArchiveProgress?.totalItems || 0}
-        remainingItems={
-          (bulkArchiveProgress?.totalItems || 0) -
-          (bulkArchiveProgress?.completedItems || 0)
-        }
-        inProgressText="Archiving senders..."
-        completedText="Archiving complete!"
-        itemLabel="senders"
-      />
+    if (!totalItems || activeItems) return;
+    const timeoutId = setTimeout(
+      () => clearArchiveSenderStatuses(emailAccountId),
+      3000,
     );
-  }
+    return () => clearTimeout(timeoutId);
+  }, [activeItems, emailAccountId, totalItems]);
+
+  if (!totalItems) return null;
+
+  const inProgressText = failedItems
+    ? t`Archiving senders... ${plural(failedItems, {
+        one: "# failed.",
+        other: "# failed.",
+      })}`
+    : t`Archiving senders...`;
+  const completedText = failedItems
+    ? t`Archiving finished: ${plural(completedItems, {
+        one: "# succeeded",
+        other: "# succeeded",
+      })}, ${plural(failedItems, {
+        one: "# failed.",
+        other: "# failed.",
+      })}`
+    : t`Archiving complete!`;
 
   return (
     <ProgressPanel
-      totalItems={totalThreads}
-      remainingItems={threadsRemaining}
-      inProgressText="Archiving emails..."
-      completedText="Archiving complete!"
-      itemLabel="emails"
+      totalItems={totalItems}
+      remainingItems={activeItems}
+      inProgressText={inProgressText}
+      completedText={completedText}
+      itemLabel={t`senders`}
     />
   );
-});
+}

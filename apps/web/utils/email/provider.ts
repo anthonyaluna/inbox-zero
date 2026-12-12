@@ -1,11 +1,16 @@
+import type { gmail_v1 } from "@googleapis/gmail";
 import {
+  type EmailAccountTokens,
   getGmailClientForEmail,
   getOutlookClientForEmail,
 } from "@/utils/email-account-client";
 import { GmailProvider } from "@/utils/email/google";
 import { OutlookProvider } from "@/utils/email/microsoft";
 import type { EmailProvider } from "@/utils/email/types";
-import { assertProviderNotRateLimited } from "@/utils/email/rate-limit";
+import {
+  assertProviderNotRateLimited,
+  type EmailProviderRateLimitState,
+} from "@/utils/email/rate-limit";
 import { toRateLimitProvider } from "@/utils/email/rate-limit-mode-error";
 import { recordEmailAccountProviderIssue } from "@/utils/email/provider-health";
 import type { Logger } from "@/utils/logger";
@@ -15,10 +20,16 @@ export async function createEmailProvider({
   emailAccountId,
   provider,
   logger,
+  tokens,
+  gmailClient,
+  rateLimitState,
 }: {
   emailAccountId: string;
   provider: string;
   logger: Logger;
+  tokens?: EmailAccountTokens;
+  gmailClient?: gmail_v1.Gmail;
+  rateLimitState?: EmailProviderRateLimitState | null;
 }): Promise<EmailProvider> {
   const rateLimitProvider = toRateLimitProvider(provider);
   if (!rateLimitProvider) throw new Error(`Unsupported provider: ${provider}`);
@@ -29,17 +40,28 @@ export async function createEmailProvider({
       provider: rateLimitProvider,
       logger,
       source: "create-email-provider",
+      prefetchedState: rateLimitState,
     });
 
     if (rateLimitProvider === "google") {
-      const client = await getGmailClientForEmail({ emailAccountId, logger });
+      const client =
+        gmailClient ??
+        (await getGmailClientForEmail({
+          emailAccountId,
+          logger,
+          tokens,
+        }));
       return withProviderFailureLogging(
         new GmailProvider(client, logger, emailAccountId),
         { emailAccountId, provider: rateLimitProvider, logger },
       );
     }
 
-    const client = await getOutlookClientForEmail({ emailAccountId, logger });
+    const client = await getOutlookClientForEmail({
+      emailAccountId,
+      logger,
+      tokens,
+    });
     return withProviderFailureLogging(new OutlookProvider(client, logger), {
       emailAccountId,
       provider: rateLimitProvider,
@@ -91,6 +113,12 @@ function withProviderFailureLogging(
       if (typeof value !== "function") return value;
 
       return (...args: unknown[]) => {
+        let failedAccessToken: string | undefined;
+        try {
+          failedAccessToken = target.getAccessToken();
+        } catch {
+          // The operation may still refresh a missing cached access token.
+        }
         try {
           const result = value.apply(target, args);
           if (!isPromiseLike(result)) return result;
@@ -98,6 +126,7 @@ function withProviderFailureLogging(
           return result.catch(async (error: unknown) => {
             await logProviderOperationFailureSafely({
               error,
+              failedAccessToken,
               emailAccountId,
               provider,
               logger,
@@ -108,6 +137,7 @@ function withProviderFailureLogging(
         } catch (error) {
           logProviderOperationFailureSafely({
             error,
+            failedAccessToken,
             emailAccountId,
             provider,
             operation: String(property),
@@ -141,12 +171,14 @@ async function logProviderOperationFailure({
   provider,
   logger,
   operation,
+  failedAccessToken,
 }: {
   error: unknown;
   emailAccountId: string;
   provider: "google" | "microsoft";
   logger: Logger;
   operation: string;
+  failedAccessToken?: string;
 }) {
   logger.warn("Email provider operation failed", {
     error,
@@ -160,6 +192,7 @@ async function logProviderOperationFailure({
     error,
     logger,
     operation,
+    failedAccessToken,
   });
   await flushLoggerSafely(logger, {
     action: "emailProvider",
@@ -175,6 +208,7 @@ async function recordProviderIssueSafely({
   error,
   logger,
   operation,
+  failedAccessToken,
 }: ProviderOperationFailureLogInput) {
   await recordEmailAccountProviderIssue({
     emailAccountId,
@@ -182,6 +216,7 @@ async function recordProviderIssueSafely({
     error,
     logger,
     operation,
+    failedAccessToken,
   }).catch((recordError) => {
     logger.warn("Failed to record provider issue", {
       error: recordError,
@@ -198,6 +233,7 @@ type ProviderOperationFailureLogInput = {
   provider: "google" | "microsoft";
   logger: Logger;
   operation: string;
+  failedAccessToken?: string;
 };
 
 function isPromiseLike(value: unknown): value is Promise<unknown> {

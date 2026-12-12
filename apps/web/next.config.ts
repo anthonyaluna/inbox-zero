@@ -4,6 +4,8 @@ import nextMdx from "@next/mdx";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { env } from "./env";
+import { isIndexingAllowed } from "./utils/indexing";
+import { LANDING_LOCALES } from "./utils/i18n/landing";
 import type { NextConfig } from "next";
 
 const withMDX = nextMdx({
@@ -14,6 +16,7 @@ const withMDX = nextMdx({
 
 const isDevelopment = process.env.NODE_ENV === "development";
 const isProductionBuild = process.env.NODE_ENV === "production";
+const playwrightRunId = process.env.PLAYWRIGHT_RUN_ID;
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const nextPackageRoot = path.dirname(
   realpathSync(require.resolve("next/package.json")),
@@ -23,9 +26,32 @@ const zodV4CorePath = path.join(
   path.dirname(require.resolve("zod/package.json")),
   "v4/core/index.js",
 );
+const linguiSwcPlugins: [string, Record<string, unknown>][] = [
+  ["@lingui/swc-plugin", {}],
+];
+const indexingAllowed = isIndexingAllowed(env.NEXT_PUBLIC_BASE_URL);
+const LANDING_LOCALE_PATTERN = LANDING_LOCALES.join("|");
+// Outlook uploads large attachments from the browser straight to Graph, which
+// is a plain-http origin when the app runs against the local emulator.
+const microsoftEmulatorOrigin = env.MICROSOFT_BASE_URL
+  ? new URL(env.MICROSOFT_BASE_URL).origin
+  : null;
 
 const nextConfig: NextConfig = {
-  allowedDevOrigins: ["127.0.0.1"],
+  allowedDevOrigins: [
+    "127.0.0.1",
+    ...(URL.canParse(env.NEXT_PUBLIC_BASE_URL)
+      ? [new URL(env.NEXT_PUBLIC_BASE_URL).hostname]
+      : []),
+  ],
+  // Sequential Playwright feature groups use separate dev servers. Isolating
+  // their caches prevents a new Turbopack process from restoring stale tasks.
+  ...(playwrightRunId && !isProductionBuild
+    ? {
+        devIndicators: false,
+        distDir: path.join(".tmp", "playwright", playwrightRunId, "next"),
+      }
+    : {}),
   experimental:
     isDevelopment || isProductionBuild
       ? {
@@ -33,25 +59,50 @@ const nextConfig: NextConfig = {
           // API while on TypeScript 6 so next build keeps filtering test/
           // mock diagnostics instead of failing on known test-only debt.
           useTypeScriptCli: false,
+          swcPlugins: linguiSwcPlugins,
+          optimizePackageImports: [
+            "recharts",
+            "framer-motion",
+            "motion",
+            "usehooks-ts",
+            "@tanstack/react-table",
+          ],
+          serverActions: {
+            bodySizeLimit: "26mb",
+          },
           ...(isDevelopment
             ? {
                 // This app has a large route graph. Avoid front-loading all
                 // route modules into memory at startup during local
                 // development.
                 preloadEntriesOnStart: false,
+                // Playwright already isolates feature groups in short-lived
+                // dev servers. Restarting one mid-test aborts active requests.
+                ...(playwrightRunId
+                  ? {
+                      devMemoryThresholdRestart: false,
+                      // Offline tests must hydrate without Next's dev-only
+                      // WebSocket debug stream, just like a production build.
+                      reactDebugChannel: false,
+                    }
+                  : {}),
               }
             : {}),
           ...(isProductionBuild
             ? {
                 // Keep the static build from fanning out too many workers at
                 // once. This trades a bit of build time for lower peak RAM.
-                staticGenerationMaxConcurrency: 4,
+                // Docker image builds share Depot workers; keep concurrency
+                // even lower there to avoid OOM keepalive failures.
+                staticGenerationMaxConcurrency:
+                  process.env.DOCKER_BUILD === "true" ? 2 : 4,
                 staticGenerationMinPagesPerWorker: 100,
               }
             : {}),
         }
       : {
           useTypeScriptCli: false,
+          swcPlugins: linguiSwcPlugins,
         },
   // Security headers: https://nextjs.org/docs/app/building-your-application/configuring/progressive-web-apps#8-securing-your-application
   async headers() {
@@ -89,9 +140,14 @@ const nextConfig: NextConfig = {
           // If you use web workers or service workers
           "worker-src 'self' blob:",
           // For API calls, SWR, external services, and Mux
-          "connect-src 'self' https: wss: https://*.mux.com https://*.litix.io",
-          // iframes for Mux player
-          "frame-src 'self' https:",
+          [
+            "connect-src 'self' https: wss: https://*.mux.com https://*.litix.io",
+            microsoftEmulatorOrigin,
+          ]
+            .filter(Boolean)
+            .join(" "),
+          // iframes for Mux player and PDF attachment previews
+          "frame-src 'self' https: blob:",
           // Prevent embedding in iframes
           "frame-ancestors 'none'",
         ].join("; "),
@@ -103,6 +159,19 @@ const nextConfig: NextConfig = {
     ];
 
     return [
+      ...(indexingAllowed
+        ? []
+        : [
+            {
+              source: "/:path*",
+              headers: [
+                {
+                  key: "X-Robots-Tag",
+                  value: "noindex, nofollow",
+                },
+              ],
+            },
+          ]),
       {
         headers: [
           ...securityHeaders,
@@ -143,14 +212,8 @@ const nextConfig: NextConfig = {
     ];
   },
   images: {
-    deviceSizes: [
-      640, 750, 828, 1080, 1200, 1280, 1440, 1920, 2048, 2560, 3840,
-    ],
+    deviceSizes: [640, 750, 828, 1080, 1200, 1280, 1440, 1920],
     remotePatterns: [
-      {
-        hostname: "img.youtube.com",
-        protocol: "https",
-      },
       {
         hostname: "image.mux.com",
         protocol: "https",
@@ -191,6 +254,9 @@ const nextConfig: NextConfig = {
       }
     : undefined,
   output: process.env.DOCKER_BUILD === "true" ? "standalone" : undefined,
+  outputFileTracingIncludes: {
+    "/mcp": ["./generated/mcp-app/*"],
+  },
   pageExtensions: ["js", "jsx", "mdx", "ts", "tsx"],
   reactStrictMode: true,
   async redirects() {
@@ -254,6 +320,11 @@ const nextConfig: NextConfig = {
         source: "/ios",
       },
       {
+        destination: "/download",
+        permanent: true,
+        source: "/desktop",
+      },
+      {
         destination:
           "https://play.google.com/store/apps/details?id=com.getinboxzero.app",
         permanent: false,
@@ -315,9 +386,19 @@ const nextConfig: NextConfig = {
         source: "/request-access",
       },
       {
-        destination: "/reply-zero",
-        permanent: false,
+        destination: "/",
+        permanent: true,
         source: "/reply-tracker",
+      },
+      {
+        destination: "/",
+        permanent: true,
+        source: "/reply-zero/:path*",
+      },
+      {
+        destination: "/",
+        permanent: true,
+        source: "/:emailAccountId/reply-zero/:path*",
       },
       {
         destination: "/",
@@ -334,22 +415,35 @@ const nextConfig: NextConfig = {
         permanent: true,
         source: "/soc2",
       },
+      // The internal route tree for translated landing pages is never the
+      // public URL.
       {
-        destination: "https://go.getinboxzero.com/sales",
-        permanent: false,
-        source: "/sales",
+        destination: "/:locale",
+        permanent: true,
+        source: `/l/:locale(${LANDING_LOCALE_PATTERN})`,
+      },
+      {
+        destination: "/:locale/:path*",
+        permanent: true,
+        source: `/l/:locale(${LANDING_LOCALE_PATTERN})/:path*`,
       },
     ];
   },
   async rewrites() {
     return [
+      // Translated landing pages: /es/pricing renders /l/es/pricing. These run
+      // after static pages but before dynamic routes like /[emailAccountId].
+      {
+        destination: "/l/:locale",
+        source: `/:locale(${LANDING_LOCALE_PATTERN})`,
+      },
+      {
+        destination: "/l/:locale/:path*",
+        source: `/:locale(${LANDING_LOCALE_PATTERN})/:path*`,
+      },
       {
         destination: "https://app.posthog.com/:path*",
         source: "/ingest/:path*",
-      },
-      {
-        destination: "https://lmsqueezy.com/affiliate.js",
-        source: "/vendor/lemon/affiliate.js",
       },
       {
         destination: "https://api.dub.co/track/:path",
@@ -367,6 +461,8 @@ const nextConfig: NextConfig = {
     "@sentry/node",
     "@vercel/queue",
     "bullmq",
+    "ioredis",
+    "jsdom-cjs",
     "mammoth",
     "unpdf",
   ],
@@ -377,9 +473,14 @@ const nextConfig: NextConfig = {
         as: "*.js",
         loaders: ["@svgr/webpack"],
       },
+      "*.po": {
+        as: "*.js",
+        loaders: ["@lingui/loader"],
+      },
     },
   },
-  // Skip TypeScript checking during E2E CI builds to save memory
+  // Skip TypeScript checking during Docker/E2E CI builds to save memory.
+  // App typechecking is covered by the Build Check workflow.
   typescript: {
     ignoreBuildErrors: process.env.SKIP_TYPE_CHECK === "true",
   },
@@ -389,6 +490,7 @@ const nextConfig: NextConfig = {
       ...config.resolve.alias,
       "zod/v4/core": zodV4CorePath,
     };
+    config.module.rules.push({ test: /\.po$/, use: "@lingui/loader" });
     return config;
   },
 };
@@ -462,7 +564,14 @@ function commonAncestorPath(firstPath: string, secondPath: string) {
     commonParts.push(firstParts[index]);
   }
 
-  return commonParts.length === 1 && commonParts[0] === ""
-    ? path.sep
-    : commonParts.join(path.sep);
+  if (commonParts.length === 1 && commonParts[0] === "") {
+    return path.sep;
+  }
+
+  // A bare Windows drive is relative to that drive's current directory.
+  if (commonParts.length === 1 && /^[A-Za-z]:$/.test(commonParts[0] ?? "")) {
+    return `${commonParts[0]}${path.sep}`;
+  }
+
+  return commonParts.join(path.sep);
 }

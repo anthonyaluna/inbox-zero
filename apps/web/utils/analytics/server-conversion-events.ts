@@ -1,6 +1,7 @@
 import type Stripe from "stripe";
 import type { HeadersInit } from "@upstash/qstash";
 import { env } from "@/env";
+import { getStripePerPersonAmount } from "@/app/(app)/premium/config";
 import type { Logger } from "@/utils/logger";
 import type { Prisma } from "@/generated/prisma/client";
 import { publishToQstash } from "@/utils/upstash";
@@ -38,6 +39,7 @@ type ServerConversionEvent = {
   };
   clickIds?: ConversionClickIds;
   logger: Logger;
+  throwOnError?: boolean;
 };
 
 export async function trackServerConversionEvent({
@@ -49,6 +51,7 @@ export async function trackServerConversionEvent({
   properties,
   clickIds,
   logger,
+  throwOnError = false,
 }: ServerConversionEvent) {
   if (!env.CONVERSION_ANALYTICS_SERVER_URL) return;
 
@@ -86,6 +89,7 @@ export async function trackServerConversionEvent({
       eventName: name,
       eventId: id,
     });
+    if (throwOnError) throw error;
   }
 }
 
@@ -94,10 +98,11 @@ export function getStripeSubscriptionConversionProperties(
 ) {
   const item = subscription.items.data[0];
   const price = item?.price;
+  const quantity = item?.quantity || 1;
   const amount =
     typeof price?.unit_amount === "number"
-      ? price.unit_amount * (item.quantity || 1)
-      : undefined;
+      ? price.unit_amount * quantity
+      : price && getStripePerPersonAmount({ priceId: price.id, quantity });
 
   const clickIds = getConversionClickIdsFromMetadata(
     subscription.metadata || {},

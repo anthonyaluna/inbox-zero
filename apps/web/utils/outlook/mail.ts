@@ -1,8 +1,7 @@
-import type { Message } from "@microsoft/microsoft-graph-types";
+import type { Message, UploadSession } from "@microsoft/microsoft-graph-types";
 import type { OutlookClient } from "@/utils/outlook/client";
 import type { Attachment } from "nodemailer/lib/mailer";
-import type { SendEmailBody } from "@/utils/gmail/mail";
-import type { WithMailerAttachments } from "@/utils/types/mail";
+import type { SendEmailBody, WithMailerAttachments } from "@/utils/types/mail";
 import type { ParsedMessage } from "@/utils/types";
 import type { EmailForAction } from "@/utils/ai/types";
 import { createOutlookReplyContent } from "@/utils/outlook/reply";
@@ -12,10 +11,17 @@ import {
   buildReplyAllRecipients,
   mergeAndDedupeRecipients,
 } from "@/utils/email/reply-all";
-import { withOutlookRetry } from "@/utils/outlook/retry";
+import {
+  withMicrosoftGraphRetry,
+  withMicrosoftGraphWriteRetry,
+} from "@/utils/outlook/retry";
 import { extractEmailAddress, extractNameFromEmail } from "@/utils/email";
+import { formatRecipientsList } from "@/utils/outlook/message";
+import { isOutlookItemNotFoundError, SafeError } from "@/utils/error";
 import { ensureEmailSendingEnabled } from "@/utils/mail";
+import { uploadResumableChunks } from "@/utils/outlook/upload-session";
 import type { Logger } from "@/utils/logger";
+import type { SendEmailOptions } from "@/utils/email/types";
 
 type GraphRecipient = {
   emailAddress: { address: string; name?: string };
@@ -25,68 +31,36 @@ type MailSendEmailBody = WithMailerAttachments<SendEmailBody>;
 const MAX_GRAPH_ATTACHMENT_SIZE_BYTES = 3 * 1024 * 1024;
 const MAX_GRAPH_UPLOAD_SESSION_SIZE_BYTES = 150 * 1024 * 1024;
 const GRAPH_UPLOAD_CHUNK_SIZE_BYTES = 320 * 1024;
-
 type SentEmailResult = Pick<Message, "id" | "conversationId">;
 
 export async function sendEmailWithHtml(
   client: OutlookClient,
   body: MailSendEmailBody,
   logger: Logger,
+  options?: SendEmailOptions,
 ): Promise<SentEmailResult> {
   ensureEmailSendingEnabled();
+
+  const toRecipients = buildGraphRecipients(body.to);
+  if (!toRecipients?.length)
+    throw new SafeError("Recipient address is required");
 
   // For replies with a message ID, use createReply for proper threading
   // Microsoft Graph's sendMail doesn't support In-Reply-To/References headers
   if (body.replyToEmail?.messageId) {
-    return sendReplyUsingCreateReply(client, body, logger);
+    return sendReplyUsingCreateReply(client, body, logger, options);
   }
 
-  const toRecipients = buildGraphRecipients(body.to);
-  if (!toRecipients?.length) throw new Error("Recipient address is required");
-  const ccRecipients = buildGraphRecipients(body.cc);
-  const bccRecipients = buildGraphRecipients(body.bcc);
-  const replyToRecipients = buildGraphRecipients(body.replyTo);
-
-  // For new emails, create draft then send to get the conversationId.
-  // sendMail returns 202 with no body, so we use the draft approach instead.
-  const draft: Message = await withOutlookRetry(
-    () =>
-      client
-        .getClient()
-        .api("/me/messages")
-        .post({
-          subject: body.subject,
-          body: {
-            contentType: "html",
-            content: body.messageHtml,
-          },
-          toRecipients,
-          ...(ccRecipients ? { ccRecipients } : {}),
-          ...(bccRecipients ? { bccRecipients } : {}),
-          ...(replyToRecipients ? { replyTo: replyToRecipients } : {}),
-        }),
-    logger,
-  );
-
-  if (body.attachments?.length) {
-    await addAttachmentsToDraft({
+  if (body.replyToEmail?.forwardedMessageId) {
+    return sendForwardUsingCreateForward(
       client,
-      draftId: draft.id || "",
-      attachments: body.attachments,
+      body,
+      body.replyToEmail.forwardedMessageId,
       logger,
-    });
+    );
   }
 
-  await withOutlookRetry(
-    () => client.getClient().api(`/me/messages/${draft.id}/send`).post({}),
-    logger,
-  );
-
-  // Draft id is no longer valid after sending; Graph doesn't return sent message id
-  return {
-    id: "",
-    conversationId: draft.conversationId,
-  };
+  return sendNewDraft(client, body, logger);
 }
 
 export async function sendEmailWithPlainText(
@@ -103,7 +77,13 @@ export async function replyToEmail(
   message: EmailForAction,
   reply: string,
   logger: Logger,
-  options?: { replyTo?: string; from?: string; attachments?: Attachment[] },
+  options?: {
+    replyTo?: string;
+    from?: string;
+    cc?: string;
+    bcc?: string;
+    attachments?: Attachment[];
+  },
 ) {
   ensureEmailSendingEnabled();
 
@@ -115,7 +95,7 @@ export async function replyToEmail(
   // Use createReply to create a properly threaded draft
   // Microsoft Graph's sendMail doesn't support setting In-Reply-To/References headers
   // Only createReply/createReplyAll endpoints ensure proper threading
-  const replyDraft: Message = await withOutlookRetry(
+  const replyDraft: Message = await withMicrosoftGraphWriteRetry(
     () =>
       client.getClient().api(`/me/messages/${message.id}/createReply`).post({}),
     logger,
@@ -125,9 +105,12 @@ export async function replyToEmail(
     options?.from,
     replyDraft.from?.emailAddress?.address,
   );
+  const ccRecipients = buildGraphRecipients(options?.cc);
+  const bccRecipients = buildGraphRecipients(options?.bcc);
+  const replyToRecipients = buildGraphRecipients(options?.replyTo);
 
   // Update the draft with our content
-  await withOutlookRetry(
+  await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
@@ -138,11 +121,9 @@ export async function replyToEmail(
             content: html,
           },
           ...(fromField ? { from: fromField } : {}),
-          ...(options?.replyTo
-            ? {
-                replyTo: [{ emailAddress: { address: options.replyTo } }],
-              }
-            : {}),
+          ...(ccRecipients ? { ccRecipients } : {}),
+          ...(bccRecipients ? { bccRecipients } : {}),
+          ...(replyToRecipients ? { replyTo: replyToRecipients } : {}),
         }),
     logger,
   );
@@ -157,14 +138,13 @@ export async function replyToEmail(
   }
 
   // Send the draft
-  await withOutlookRetry(
+  await withMicrosoftGraphWriteRetry(
     () => client.getClient().api(`/me/messages/${replyDraft.id}/send`).post({}),
     logger,
   );
 
-  // Draft ID is no longer valid after /send; Graph doesn't return sent message ID
   return {
-    id: "",
+    id: replyDraft.id,
     conversationId: replyDraft.conversationId,
   };
 }
@@ -191,7 +171,7 @@ export async function forwardEmail(
   const bccRecipients = buildGraphRecipients(options.bcc);
 
   // Get the original message
-  const originalMessage: Message = await withOutlookRetry(
+  const originalMessage: Message = await withMicrosoftGraphRetry(
     () => client.getClient().api(`/me/messages/${options.messageId}`).get(),
     logger,
   );
@@ -204,7 +184,8 @@ export async function forwardEmail(
     textHtml: originalMessage.body?.content || "",
     headers: {
       from: originalMessage.from?.emailAddress?.address || "",
-      to: originalMessage.toRecipients?.[0]?.emailAddress?.address || "",
+      to: formatRecipientsList(originalMessage.toRecipients) || "",
+      cc: formatRecipientsList(originalMessage.ccRecipients),
       subject: originalMessage.subject || "",
       date: originalMessage.receivedDateTime || new Date().toISOString(),
     },
@@ -216,7 +197,7 @@ export async function forwardEmail(
     conversationIndex: originalMessage.conversationId || "",
   };
 
-  const forwardDraft: Message = await withOutlookRetry(
+  const forwardDraft: Message = await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
@@ -230,7 +211,7 @@ export async function forwardEmail(
     forwardDraft.from?.emailAddress?.address,
   );
 
-  await withOutlookRetry(
+  await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
@@ -252,14 +233,14 @@ export async function forwardEmail(
     logger,
   );
 
-  await withOutlookRetry(
+  await withMicrosoftGraphWriteRetry(
     () =>
       client.getClient().api(`/me/messages/${forwardDraft.id}/send`).post({}),
     logger,
   );
 
   return {
-    id: "",
+    id: forwardDraft.id,
     conversationId: forwardDraft.conversationId,
   };
 }
@@ -289,14 +270,15 @@ export async function draftEmail(
     userEmails,
   );
 
-  const overrideToRecipient = args.to
-    ? {
-        emailAddress: {
-          address: extractEmailAddress(recipients.to),
-          name: extractNameFromEmail(recipients.to),
-        },
-      }
+  // A rule's draft recipients can list several addresses. An explicit `to`
+  // that holds no valid address must fail rather than fall back to the
+  // original sender, which would address the draft to someone else.
+  const overrideToRecipients = args.to
+    ? buildGraphRecipients(recipients.to)
     : undefined;
+  if (args.to && !overrideToRecipients?.length) {
+    throw new SafeError("Draft recipient address is invalid");
+  }
 
   const fallbackToRecipient = {
     emailAddress: {
@@ -305,10 +287,18 @@ export async function draftEmail(
     },
   };
 
-  const toRecipient =
-    overrideToRecipient ??
-    originalEmail.rawRecipients?.from ??
-    fallbackToRecipient;
+  // Reply-To wins over From, as in buildReplyAllRecipients, and may list
+  // several addresses. Without one, the raw From recipient is used so its
+  // display name is kept as Outlook has it.
+  const replyToRecipients = originalEmail.headers["reply-to"]
+    ? buildGraphRecipients(recipients.to)
+    : undefined;
+  const rawFromRecipient = originalEmail.headers["reply-to"]
+    ? undefined
+    : originalEmail.rawRecipients?.from;
+
+  const toRecipients = overrideToRecipients ??
+    replyToRecipients ?? [rawFromRecipient ?? fallbackToRecipient];
 
   // Build CC list from reply-all and args
   const ccAddresses = mergeAndDedupeRecipients(recipients.cc, args.cc);
@@ -332,7 +322,7 @@ export async function draftEmail(
 
   // Get the original message's isRead status before creating the draft
   // Microsoft Graph's createReplyAll automatically marks the original as read
-  const originalMessage: Message = await withOutlookRetry(
+  const originalMessage: Message = await withMicrosoftGraphRetry(
     () =>
       client
         .getClient()
@@ -345,7 +335,7 @@ export async function draftEmail(
 
   // Use createReplyAll endpoint to create a proper reply draft
   // This ensures the draft is linked to the original message as a reply all
-  const replyDraft: Message = await withOutlookRetry(
+  const replyDraft: Message = await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
@@ -363,7 +353,7 @@ export async function draftEmail(
     updateRequest.header("If-Match", etag);
   }
 
-  const updatedDraft: Message = await withOutlookRetry(
+  const updatedDraft: Message = await withMicrosoftGraphWriteRetry(
     () =>
       updateRequest.patch({
         subject: args.subject || originalEmail.headers.subject,
@@ -371,7 +361,7 @@ export async function draftEmail(
           contentType: "html",
           content: html,
         },
-        toRecipients: [toRecipient],
+        toRecipients,
         ccRecipients,
         bccRecipients,
       }),
@@ -390,7 +380,7 @@ export async function draftEmail(
   // Restore the original message's unread status if it was unread before
   // createReplyAll automatically marks the original message as read
   if (wasUnread) {
-    await withOutlookRetry(
+    await withMicrosoftGraphWriteRetry(
       () =>
         client
           .getClient()
@@ -415,13 +405,14 @@ async function sendReplyUsingCreateReply(
   client: OutlookClient,
   body: MailSendEmailBody,
   logger: Logger,
+  options?: SendEmailOptions,
 ): Promise<SentEmailResult> {
   const originalMessageId = body.replyToEmail!.messageId!;
 
   // Use createReply to create a properly threaded draft
   // Microsoft Graph's createReply automatically sets In-Reply-To and References headers
   // based on the original message, ensuring proper threading across email providers
-  const replyDraft: Message = await withOutlookRetry(
+  const replyDraft: Message = await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
@@ -430,28 +421,39 @@ async function sendReplyUsingCreateReply(
     logger,
   );
 
+  const toRecipients = buildGraphRecipients(body.to);
+  const ccRecipients = buildGraphRecipients(body.cc);
+  const bccRecipients = buildGraphRecipients(body.bcc);
+  const replyToRecipients = buildGraphRecipients(body.replyTo);
+  const fromField = buildGraphFromField(
+    body.from,
+    replyDraft.from?.emailAddress?.address,
+  );
+
   // Update the draft with our content and recipients
   // Note: We cannot set In-Reply-To/References headers via internetMessageHeaders
   // as Microsoft Graph only allows custom headers (starting with x-) there.
   // The createReply endpoint handles standard threading headers automatically.
-  await withOutlookRetry(
+  await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
         .api(`/me/messages/${replyDraft.id}`)
         .patch({
-          subject: body.subject,
+          // Exchange starts a new conversation when the reply subject changes.
+          ...(options?.preserveThreadSubject ? {} : { subject: body.subject }),
           body: {
             contentType: "html",
             content: body.messageHtml,
           },
-          toRecipients: [{ emailAddress: { address: body.to } }],
-          ...(body.cc
-            ? { ccRecipients: [{ emailAddress: { address: body.cc } }] }
-            : {}),
-          ...(body.bcc
-            ? { bccRecipients: [{ emailAddress: { address: body.bcc } }] }
-            : {}),
+          ...(toRecipients ? { toRecipients } : {}),
+          ...(ccRecipients ? { ccRecipients } : {}),
+          ...(bccRecipients ? { bccRecipients } : {}),
+          // createReply starts from an empty Reply-To, so a caller's Reply-To
+          // (e.g. the filebot +ai address) would otherwise be dropped and the
+          // user's answer would go to their own inbox instead.
+          ...(replyToRecipients ? { replyTo: replyToRecipients } : {}),
+          ...(fromField ? { from: fromField } : {}),
         }),
     logger,
   );
@@ -466,15 +468,156 @@ async function sendReplyUsingCreateReply(
   }
 
   // Send the draft
-  await withOutlookRetry(
+  await withMicrosoftGraphWriteRetry(
     () => client.getClient().api(`/me/messages/${replyDraft.id}/send`).post({}),
     logger,
   );
 
-  // Draft ID is no longer valid after /send; Graph doesn't return sent message ID
   return {
-    id: "",
+    id: replyDraft.id,
     conversationId: replyDraft.conversationId,
+  };
+}
+
+/**
+ * Graph treats `conversationId` as read-only, so a draft posted to
+ * `/me/messages` always opens a new conversation. Drafting from the forwarded
+ * message is the only way to keep a forward in the thread it came from, and it
+ * carries the original attachments across as well.
+ */
+async function sendForwardUsingCreateForward(
+  client: OutlookClient,
+  body: MailSendEmailBody,
+  forwardedMessageId: string,
+  logger: Logger,
+): Promise<SentEmailResult> {
+  const forwardDraft = await createForwardDraft(
+    client,
+    forwardedMessageId,
+    logger,
+  );
+  const toRecipients = buildGraphRecipients(body.to);
+  const ccRecipients = buildGraphRecipients(body.cc);
+  const bccRecipients = buildGraphRecipients(body.bcc);
+  const replyToRecipients = buildGraphRecipients(body.replyTo);
+  const fromField = buildGraphFromField(
+    body.from,
+    forwardDraft.from?.emailAddress?.address,
+  );
+
+  await withMicrosoftGraphWriteRetry(
+    () =>
+      client
+        .getClient()
+        .api(`/me/messages/${forwardDraft.id}`)
+        .patch({
+          subject: body.subject,
+          body: {
+            contentType: "html",
+            content: body.messageHtml,
+          },
+          ...(toRecipients ? { toRecipients } : {}),
+          ...(ccRecipients ? { ccRecipients } : {}),
+          ...(bccRecipients ? { bccRecipients } : {}),
+          ...(replyToRecipients ? { replyTo: replyToRecipients } : {}),
+          ...(fromField ? { from: fromField } : {}),
+        }),
+    logger,
+  );
+
+  if (body.attachments?.length) {
+    await addAttachmentsToDraft({
+      client,
+      draftId: forwardDraft.id || "",
+      attachments: body.attachments,
+      logger,
+    });
+  }
+
+  await withMicrosoftGraphWriteRetry(
+    () =>
+      client.getClient().api(`/me/messages/${forwardDraft.id}/send`).post({}),
+    logger,
+  );
+
+  return {
+    id: forwardDraft.id,
+    conversationId: forwardDraft.conversationId,
+  };
+}
+
+async function createForwardDraft(
+  client: OutlookClient,
+  forwardedMessageId: string,
+  logger: Logger,
+): Promise<Message> {
+  try {
+    return await withMicrosoftGraphWriteRetry(
+      () =>
+        client
+          .getClient()
+          .api(`/me/messages/${forwardedMessageId}/createForward`)
+          .post({}),
+      logger,
+    );
+  } catch (error) {
+    if (!isOutlookItemNotFoundError(error)) throw error;
+    throw new SafeError(
+      "Reload the original message before forwarding. Its attachments could not be verified.",
+    );
+  }
+}
+
+/**
+ * Creating the draft before sending returns the conversation id, which
+ * `sendMail` withholds behind its empty 202.
+ */
+async function sendNewDraft(
+  client: OutlookClient,
+  body: MailSendEmailBody,
+  logger: Logger,
+): Promise<SentEmailResult> {
+  const toRecipients = buildGraphRecipients(body.to);
+  const ccRecipients = buildGraphRecipients(body.cc);
+  const bccRecipients = buildGraphRecipients(body.bcc);
+  const replyToRecipients = buildGraphRecipients(body.replyTo);
+
+  const draft: Message = await withMicrosoftGraphWriteRetry(
+    () =>
+      client
+        .getClient()
+        .api("/me/messages")
+        .post({
+          subject: body.subject,
+          body: {
+            contentType: "html",
+            content: body.messageHtml,
+          },
+          toRecipients,
+          ...(ccRecipients ? { ccRecipients } : {}),
+          ...(bccRecipients ? { bccRecipients } : {}),
+          ...(replyToRecipients ? { replyTo: replyToRecipients } : {}),
+        }),
+    logger,
+  );
+
+  if (body.attachments?.length) {
+    await addAttachmentsToDraft({
+      client,
+      draftId: draft.id || "",
+      attachments: body.attachments,
+      logger,
+    });
+  }
+
+  await withMicrosoftGraphWriteRetry(
+    () => client.getClient().api(`/me/messages/${draft.id}/send`).post({}),
+    logger,
+  );
+
+  return {
+    id: draft.id,
+    conversationId: draft.conversationId,
   };
 }
 
@@ -531,7 +674,7 @@ function buildGraphFromField(
   };
 }
 
-async function addAttachmentsToDraft({
+export async function addAttachmentsToDraft({
   client,
   draftId,
   attachments,
@@ -549,7 +692,7 @@ async function addAttachmentsToDraft({
     if (!result) continue;
     const { buffer, base64 } = result;
     if (buffer.length <= MAX_GRAPH_ATTACHMENT_SIZE_BYTES) {
-      await withOutlookRetry(
+      await withMicrosoftGraphWriteRetry(
         () =>
           client
             .getClient()
@@ -559,6 +702,9 @@ async function addAttachmentsToDraft({
               name: attachment.filename || "attachment.pdf",
               contentType: attachment.contentType || "application/octet-stream",
               contentBytes: base64 ?? buffer.toString("base64"),
+              ...(attachment.cid
+                ? { contentId: attachment.cid, isInline: true }
+                : {}),
             }),
         logger,
       );
@@ -638,7 +784,7 @@ async function uploadAttachmentViaSession({
   content: Buffer;
   logger: Logger;
 }) {
-  const uploadSession = await withOutlookRetry(
+  const uploadSession = await withMicrosoftGraphWriteRetry(
     () =>
       client
         .getClient()
@@ -649,147 +795,25 @@ async function uploadAttachmentViaSession({
             name: attachment.filename || "attachment.pdf",
             contentType: attachment.contentType || "application/octet-stream",
             size: content.length,
+            ...(attachment.cid
+              ? { contentId: attachment.cid, isInline: true }
+              : {}),
           },
         }),
     logger,
   );
 
-  const uploadUrl = (uploadSession as { uploadUrl?: string }).uploadUrl;
+  const uploadUrl = (uploadSession as UploadSession).uploadUrl;
   if (!uploadUrl) {
     throw new Error("Failed to create Outlook attachment upload session");
   }
 
-  let start = 0;
-  while (start < content.length) {
-    const end = Math.min(start + GRAPH_UPLOAD_CHUNK_SIZE_BYTES, content.length);
-    const chunk = content.subarray(start, end);
-    start = await withOutlookRetry(
-      () =>
-        uploadAttachmentChunk({
-          uploadUrl,
-          chunk,
-          start,
-          end,
-          totalSize: content.length,
-        }),
-      logger,
-    );
-  }
-}
-
-async function uploadAttachmentChunk({
-  uploadUrl,
-  chunk,
-  start,
-  end,
-  totalSize,
-}: {
-  uploadUrl: string;
-  chunk: Buffer;
-  start: number;
-  end: number;
-  totalSize: number;
-}): Promise<number> {
-  const response = await fetch(uploadUrl, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": String(chunk.length),
-      "Content-Range": `bytes ${start}-${end - 1}/${totalSize}`,
-    },
-    body: new Uint8Array(chunk),
+  await uploadResumableChunks({
+    uploadUrl,
+    content,
+    chunkSizeBytes: GRAPH_UPLOAD_CHUNK_SIZE_BYTES,
+    logger,
+    action: "upload Outlook attachment chunk",
+    statusAction: "fetch Outlook upload session status",
   });
-
-  if (response.status === 201) {
-    return totalSize;
-  }
-
-  if (response.status === 200 || response.status === 202) {
-    const uploadStatus = (await response.json()) as UploadSessionStatus;
-    const nextStart = getNextExpectedRangeStart(
-      uploadStatus.nextExpectedRanges,
-    );
-    if (typeof nextStart !== "number") {
-      throw new Error(
-        `Outlook upload session returned ${response.status} without nextExpectedRanges`,
-      );
-    }
-
-    return nextStart;
-  }
-
-  if (response.status === 416) {
-    const uploadStatus = await getUploadSessionStatus(uploadUrl);
-    if (!uploadStatus) {
-      return end;
-    }
-
-    const nextStart = getNextExpectedRangeStart(
-      uploadStatus.nextExpectedRanges,
-    );
-    if (typeof nextStart === "number" && nextStart > start) {
-      return nextStart;
-    }
-
-    throw new Error(
-      "Outlook upload session returned 416 without a usable resume range",
-    );
-  }
-
-  return await throwOutlookResponseError(
-    response,
-    "upload Outlook attachment chunk",
-  );
-}
-
-interface UploadSessionStatus {
-  nextExpectedRanges?: string[];
-}
-
-async function getUploadSessionStatus(
-  uploadUrl: string,
-): Promise<UploadSessionStatus | null> {
-  const response = await fetch(uploadUrl, { method: "GET" });
-
-  if (response.status === 404 || response.status === 405) {
-    return null;
-  }
-
-  if (!response.ok) {
-    return await throwOutlookResponseError(
-      response,
-      "fetch Outlook upload session status",
-    );
-  }
-
-  return (await response.json()) as UploadSessionStatus;
-}
-
-function getNextExpectedRangeStart(nextExpectedRanges?: string[]) {
-  const nextRange = nextExpectedRanges?.[0];
-  if (!nextRange) return null;
-
-  const [rangeStart] = nextRange.split("-");
-  if (!rangeStart) return null;
-
-  const parsedRangeStart = Number.parseInt(rangeStart, 10);
-  return Number.isNaN(parsedRangeStart) ? null : parsedRangeStart;
-}
-
-async function throwOutlookResponseError(
-  response: Response,
-  action: string,
-): Promise<never> {
-  const errorText = await response.text();
-  const error = new Error(
-    `Failed to ${action}: ${response.status} ${
-      errorText || response.statusText
-    }`,
-  );
-  Object.assign(error, {
-    status: response.status,
-    body: errorText,
-    response: { headers: response.headers, status: response.status },
-  });
-  throw error;
 }
