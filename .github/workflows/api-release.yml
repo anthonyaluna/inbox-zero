@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   publish-npm:
+    if: github.repository == 'elie222/inbox-zero'
     runs-on: ubuntu-latest
 
     steps:

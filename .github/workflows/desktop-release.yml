@@ -262,7 +262,7 @@ jobs:
 
   publish:
     needs: package
-    if: github.ref_type == 'tag' || inputs.publish
+    if: github.repository == 'elie222/inbox-zero' && (github.ref_type == 'tag' || inputs.publish)
     runs-on: ubuntu-latest
 
     steps:

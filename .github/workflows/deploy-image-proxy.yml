@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.repository == 'elie222/inbox-zero'
     runs-on: ubuntu-latest
 
     env:

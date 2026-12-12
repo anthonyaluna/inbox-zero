@@ -54,6 +54,7 @@ jobs:
           path: packages/cli/dist/${{ matrix.artifact }}.tar.gz
 
   publish-npm:
+    if: github.repository == 'elie222/inbox-zero'
     runs-on: ubuntu-latest
 
     steps:
@@ -97,6 +98,7 @@ jobs:
           npm publish --provenance --access public
 
   release:
+    if: github.repository == 'elie222/inbox-zero'
     needs: build
     runs-on: ubuntu-latest
 
