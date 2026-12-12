@@ -151,7 +151,11 @@ jobs:
           delimiter="PLAYWRIGHT_FILES_$(openssl rand -hex 16)"
           {
             echo "PLAYWRIGHT_CHANGED_FILES<<$delimiter"
-            cat "$changed_files_path"
+            # Leave the selector empty for large diffs so the full suite runs
+            # without exceeding Linux's per-environment-variable limit.
+            if [[ $(wc -c < "$changed_files_path") -le 98304 ]]; then
+              cat "$changed_files_path"
+            fi
             echo "$delimiter"
             echo "PLAYWRIGHT_CHANGED_TEST_FILES<<$delimiter"
             cat "$changed_test_files_path"
